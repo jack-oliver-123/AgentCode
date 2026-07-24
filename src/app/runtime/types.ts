@@ -14,9 +14,85 @@ export interface NoticeDescriptor {
 
 export interface PanelDescriptor {
   id: string;
-  kind: 'help' | 'status' | 'session' | 'memory' | 'permission' | 'review' | 'custom';
+  kind: 'help' | 'status' | 'session' | 'memory' | 'permission' | 'review' | 'skill' | 'custom';
   title: string;
   data: unknown;
+}
+
+export type SkillWatchState = 'static' | 'ready' | 'degraded' | 'reloading';
+
+export interface SkillStatusCounts {
+  available: number;
+  active: number;
+  shadowed: number;
+  quarantined: number;
+  commandConflicts: number;
+  watchErrors: number;
+}
+
+export interface SkillRuntimeSnapshot {
+  catalogGeneration: number;
+  counts: SkillStatusCounts;
+  activeNames: readonly string[];
+  watchState: SkillWatchState;
+  activeChild?: {
+    name: string;
+    runId: string;
+  };
+  fault?: 'archive_io_uncertain';
+}
+
+export interface SkillPanelDiagnostic {
+  code: string;
+  severity: 'error' | 'warning';
+  recoverable: boolean;
+  field?: string;
+  name?: string;
+}
+
+export interface SkillPanelAvailableEntry {
+  name: string;
+  description: string;
+  source: string;
+  execution: 'shared' | 'isolated';
+  packageHash: string;
+  shortCommand: boolean;
+}
+
+export interface SkillPanelActiveEntry {
+  name: string;
+  source: string;
+  execution: 'shared' | 'isolated';
+  packageHash: string;
+  current: boolean;
+}
+
+export interface SkillPanelCandidateEntry {
+  name: string;
+  source: string;
+  diagnostics: readonly SkillPanelDiagnostic[];
+}
+
+export interface SkillPanelSnapshot {
+  generation: number;
+  watch: {
+    state: SkillWatchState;
+    errors: readonly SkillPanelDiagnostic[];
+  };
+  counts: Omit<SkillStatusCounts, 'watchErrors'>;
+  available: readonly SkillPanelAvailableEntry[];
+  active: readonly SkillPanelActiveEntry[];
+  shadowed: readonly SkillPanelCandidateEntry[];
+  quarantined: readonly SkillPanelCandidateEntry[];
+  commandConflicts: readonly SkillPanelDiagnostic[];
+  diagnostics: readonly SkillPanelDiagnostic[];
+  activeChild?: {
+    name: string;
+    runId: string;
+    packageHash: string;
+  };
+  fault?: 'archive_io_uncertain';
+  truncated: Readonly<Record<string, boolean>>;
 }
 
 export interface InteractionDescriptor {
@@ -84,6 +160,7 @@ export interface AppSnapshot {
   run: RunSnapshot;
   queue: QueueSnapshot;
   permissions: PermissionSnapshot;
+  skills: SkillRuntimeSnapshot;
   session?: SessionSnapshot;
   notice?: NoticeDescriptor;
   panel?: PanelDescriptor;
@@ -113,8 +190,9 @@ export type AppEvent =
   | { type: 'run.changed'; run: RunSnapshot }
   | { type: 'queue.changed'; queue: QueueSnapshot }
   | { type: 'permission.changed'; permissions: PermissionSnapshot }
-  | { type: 'session.activated'; session: SessionSnapshot; queue?: QueueSnapshot }
-  | { type: 'session.updated'; session: SessionSnapshot; queue?: QueueSnapshot }
+  | { type: 'skills.changed'; sessionId: string; skills: SkillRuntimeSnapshot }
+  | { type: 'session.activated'; session: SessionSnapshot; queue?: QueueSnapshot; skills?: SkillRuntimeSnapshot }
+  | { type: 'session.updated'; session: SessionSnapshot; queue?: QueueSnapshot; skills?: SkillRuntimeSnapshot }
   | { type: 'session.renamed'; sessionId: string; name: string; updatedAt: number }
   | { type: 'audit.appended'; event: AuditEvent }
   | { type: 'chat.changed'; state: import('../../session/types.js').ChatSessionState };
@@ -124,6 +202,7 @@ export interface AppRuntimeOptions {
   session?: SessionSnapshot;
   queue?: QueueSnapshot;
   permissions?: PermissionSnapshot;
+  skills?: SkillRuntimeSnapshot;
   chat?: import('../../session/types.js').ChatSessionState;
 }
 

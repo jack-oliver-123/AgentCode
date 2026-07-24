@@ -6,6 +6,7 @@ import {
   createSearchCodeTool,
   createWriteFileTool,
 } from './builtins/index.js';
+import { assertOrdinaryToolDefinitions } from './scopedRegistry.js';
 import type { ProviderToolDeclaration, ToolDefinition, ToolRegistry, ToolRisk } from './types.js';
 
 /** 从任意工具列表创建静态 registry */
@@ -29,7 +30,8 @@ class StaticToolRegistry implements ToolRegistry {
   private readonly toolsByName: ReadonlyMap<string, ToolDefinition>;
 
   constructor(tools: readonly ToolDefinition[]) {
-    this.tools = [...tools];
+    assertOrdinaryToolDefinitions(tools);
+    this.tools = Object.freeze([...tools]);
     this.toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
   }
 
@@ -68,7 +70,17 @@ class CompositeToolRegistry implements ToolRegistry {
   constructor(
     private readonly providerTools: ToolRegistry,
     private readonly hiddenTools: ReadonlyMap<string, ToolDefinition>,
-  ) {}
+  ) {
+    for (const [name, tool] of hiddenTools) {
+      if (name !== tool.name) {
+        throw new Error(`hidden tool map key "${name}" does not match tool name "${tool.name}".`);
+      }
+    }
+    assertOrdinaryToolDefinitions(
+      [...providerTools.list(), ...hiddenTools.values()],
+      'composite tool registry',
+    );
+  }
 
   list(): readonly ToolDefinition[] {
     return [...this.providerTools.list(), ...this.hiddenTools.values()];

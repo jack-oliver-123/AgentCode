@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { runAgentLoop } from '../agent/AgentLoop.js';
 import type {
   AgentLoopConfig,
@@ -6,29 +7,48 @@ import type {
   AgentLoopInput,
   AgentLoopMode,
   PlanStep,
+  SkillRunCommittedActivity,
   SteerGuidance,
 } from '../agent/types.js';
-import type { AgentMode } from '../app/runtime/types.js';
-import type { PermissionManager } from '../app/permissions/PermissionManager.js';
 import { DEFAULT_AGENT_LOOP_CONFIG } from '../agent/types.js';
+import type { PermissionManager } from '../app/permissions/PermissionManager.js';
+import type { AgentMode } from '../app/runtime/types.js';
+import type {
+  SkillRunControllerPort,
+  SkillRunControllerResult,
+  SkillRunResourceResult,
+} from '../app/skills/SkillRunController.js';
+import type { SkillSessionRuntimePort } from '../app/skills/SkillSessionRuntime.js';
+import type { SkillCatalogSnapshot, SkillDefinition, SkillInvocation } from '../app/skills/types.js';
 import type { AgentConfig } from '../config/schema.js';
 import { ContextManager } from '../context/ContextManager.js';
 import { lookupContextWindow } from '../context/contextWindow.js';
-import { join } from 'node:path';
 import type { AutoNoteWriterPort } from '../notes/AutoNoteWriter.js';
-import type { ChatModelProvider, ChatMessage as ProviderChatMessage } from '../providers/types.js';
+import type {
+  ChatModelProvider,
+  ChatMessage as ProviderChatMessage,
+  ProviderTextMessage,
+  ProviderTextProvenance,
+} from '../providers/types.js';
 import { type PublicError, toPublicError } from '../shared/errors.js';
 import { type IdGenerator, createId } from '../shared/ids.js';
 import { getGitContext } from '../system-prompt/getGitContext.js';
 import { buildSystemPrompt } from '../system-prompt/index.js';
 import type { EnvContext, SystemPromptBuilder, SystemPromptModule } from '../system-prompt/types.js';
-import { summarizeToolResult } from '../tools/summarize.js';
-import type { ToolExecutionContext, ToolRegistry } from '../tools/types.js';
-import type { AskPermissionFn, PermissionChecker, PermissionMode } from '../tools/permissions/types.js';
 import { createPermissionChecker } from '../tools/permissions/checker.js';
 import { loadPermissionRules } from '../tools/permissions/config.js';
+import type { AskPermissionFn, PermissionChecker, PermissionMode } from '../tools/permissions/types.js';
+import { summarizeToolResult } from '../tools/summarize.js';
+import type { ToolExecutionContext, ToolRegistry } from '../tools/types.js';
+import type {
+  ArchiveCommitResult,
+  ArchiveCommitStatus,
+  SessionArchiveActivity,
+  SessionArchivePort,
+  SkillTurnEnvelopeInput,
+} from './SessionArchive.js';
+import { ArchiveIoUncertainError } from './SessionArchive.js';
 import { cloneProviderMessage } from './archiveSchema.js';
-import type { SessionArchiveActivity, SessionArchivePort } from './SessionArchive.js';
 import type {
   ChatMessage,
   ChatSessionActivity,
@@ -78,10 +98,43 @@ export interface ChatSessionControllerOptions {
   autoNoteWriter?: AutoNoteWriterPort;
   /** Stop 时使当前 run 的待决工具审批过期。 */
   expireApprovals?: (runId: string) => void | Promise<void>;
+  /** Session-scoped shared Skill state and pinned run environment. */
+  skillSessionRuntime?: SkillSessionRuntimePort;
+  /** Isolated child runner used by explicit Skill invocations. */
+  skillRunController?: SkillRunControllerPort;
+  /** Pinned resource service used by explicit isolated child runs. */
+  readSkillResource?: (
+    definition: SkillDefinition,
+    input: {
+      readonly path: string;
+      readonly mode: 'content' | 'materialize';
+      readonly assertCanExecute?: () => void;
+    },
+  ) => Promise<SkillRunResourceResult>;
 }
 
 export interface SubmitUserTextOptions {
   signal?: AbortSignal;
+  uiText?: string;
+  provenance?: ProviderTextProvenance;
+  skillCatalog?: SkillCatalogSnapshot;
+  resumeSkillRun?: boolean;
+}
+
+export type SkillInvocationSubmissionResult =
+  | { readonly status: 'committed'; readonly result: SkillRunControllerResult }
+  | { readonly status: 'not_committed' | 'uncertain'; readonly result: SkillRunControllerResult }
+  | { readonly status: 'rejected'; readonly message: string };
+
+interface PendingSkillTurn {
+  readonly invocation: SkillInvocation;
+  readonly definitionSourceId: string;
+  readonly definitionPackageHash: string;
+  readonly envelope: SkillTurnEnvelopeInput;
+  readonly userMessage: ChatMessage;
+  readonly assistantMessage: ChatMessage;
+  readonly providerMessages: readonly ProviderChatMessage[];
+  readonly result: SkillRunControllerResult;
 }
 
 export type SessionControlAcceptance =
@@ -139,6 +192,10 @@ export class ChatSessionController {
   private readonly sessionArchive: SessionArchivePort | undefined;
   private readonly autoNoteWriter: AutoNoteWriterPort | undefined;
   private readonly expireApprovals: ((runId: string) => void | Promise<void>) | undefined;
+  private readonly skillSessionRuntime: SkillSessionRuntimePort | undefined;
+  private readonly skillRunController: SkillRunControllerPort | undefined;
+  private readonly readSkillResource: ChatSessionControllerOptions['readSkillResource'];
+  private readonly pendingSkillTurns = new Map<string, PendingSkillTurn>();
   private activeAbortController: AbortController | undefined;
   private activeRunId: string | undefined;
   private acceptingSteers = false;
@@ -165,6 +222,9 @@ export class ChatSessionController {
     this.sessionArchive = options.sessionArchive;
     this.autoNoteWriter = options.autoNoteWriter;
     this.expireApprovals = options.expireApprovals;
+    this.skillSessionRuntime = options.skillSessionRuntime;
+    this.skillRunController = options.skillRunController;
+    this.readSkillResource = options.readSkillResource;
     this.permissionManager = options.permissionManager;
 
     const configuredPermissionMode = options.permissionMode ?? this.config.permissionMode;
@@ -191,7 +251,7 @@ export class ChatSessionController {
     this.systemPrompt = system;
 
     // 权限系统初始化
-    const homeDir = options.homeDir ?? (process.env.HOME ?? process.env.USERPROFILE ?? '');
+    const homeDir = options.homeDir ?? process.env.HOME ?? process.env.USERPROFILE ?? '';
     const ruleConfig = loadPermissionRules(this.cwd, homeDir);
     this.permissionChecker = createPermissionChecker({
       mode: this.resolvePermissionMode(this.currentMode),
@@ -201,17 +261,15 @@ export class ChatSessionController {
     });
 
     // 上下文管理器初始化（可注入，用于测试）
-    this.contextManager = options.contextManager ?? new ContextManager(
-      this.provider,
-      this.config.model,
-      {
+    this.contextManager =
+      options.contextManager ??
+      new ContextManager(this.provider, this.config.model, {
         contextWindow: lookupContextWindow(this.config.model),
         offloadThresholdBytes: 8192,
         turnOffloadThresholdBytes: 32768,
         cacheDir: join(this.cwd, '.agentcode', 'context-cache'),
         timeoutMs: this.config.request.timeoutMs,
-      },
-    );
+      });
 
     const initialProviderContext = (options.initialProviderContext ?? []).map(cloneProviderMessage);
     const initialMessages = (options.initialMessages ?? []).map(cloneMessage);
@@ -250,6 +308,11 @@ export class ChatSessionController {
       : undefined;
   }
 
+  assertExecutionReady(): void {
+    this.sessionArchive?.assertReady?.();
+    this.skillSessionRuntime?.assertExecutionReady();
+  }
+
   getContextStatus(): { estimatedTokens: number; contextWindow: number; compaction: string } {
     return {
       estimatedTokens: this.contextManager.estimated,
@@ -260,7 +323,7 @@ export class ChatSessionController {
 
   async persistReviewResult(reviewId: string, content: unknown): Promise<void> {
     const createdAt = this.now();
-    await this.sessionArchive?.appendActivity?.({
+    await this.persistSessionActivity({
       type: 'review.result',
       reviewId,
       content,
@@ -289,7 +352,7 @@ export class ChatSessionController {
       createdAt: this.now(),
     };
     try {
-      await this.sessionArchive?.appendActivity?.({ type: 'steer', ...guidance, runId });
+      await this.persistSessionActivity({ type: 'steer', ...guidance, runId });
     } catch {
       return { accepted: false, reason: 'persistence_failed' };
     }
@@ -311,7 +374,7 @@ export class ChatSessionController {
       createdAt: this.now(),
     };
     try {
-      await this.sessionArchive?.appendActivity?.({ type: 'steer', ...guidance, runId });
+      await this.persistSessionActivity({ type: 'steer', ...guidance, runId });
     } catch {
       return { accepted: false, reason: 'persistence_failed' };
     }
@@ -326,11 +389,13 @@ export class ChatSessionController {
     }
     this.activeAbortController.abort();
     await this.expireApprovals?.(runId);
-    this.activities.push({ id: this.createIdFn('activity'), type: 'stopped', runId, createdAt: this.now() });
+    const createdAt = this.now();
     try {
-      await this.sessionArchive?.appendActivity?.({ type: 'run.stopped', runId, createdAt: this.now() });
+      await this.persistSessionActivity({ type: 'run.stopped', runId, createdAt });
     } catch (error) {
       console.warn('[SessionArchive] Stop activity persistence failed', error);
+    } finally {
+      this.activities.push({ id: this.createIdFn('activity'), type: 'stopped', runId, createdAt });
     }
     return { accepted: true };
   }
@@ -345,19 +410,35 @@ export class ChatSessionController {
       yield this.createStateChangedEvent();
       return;
     }
+    try {
+      this.assertExecutionReady();
+    } catch (error) {
+      this.status = 'error';
+      this.lastError = toPublicError(error);
+      yield this.createStateChangedEvent();
+      return;
+    }
 
     const previousStatus = this.status;
     const previousLastError = this.lastError;
+    let executionError: PublicError | undefined;
     this.status = 'streaming';
     try {
       yield this.createStateChangedEvent();
       try {
-        await this.contextManager.offloadToolResults(this.providerContext);
-        const result = await this.contextManager.compact(this.providerContext, {
-          trigger: 'manual',
-          originalUserMessages: this.getOriginalUserMessages(),
-          ...(instructions !== undefined ? { instructions } : {}),
-        });
+        await this.contextManager.offloadToolResults(this.providerContext, undefined, () =>
+          this.assertExecutionReady(),
+        );
+        const result = await this.contextManager.compact(
+          this.providerContext,
+          {
+            trigger: 'manual',
+            originalUserMessages: this.getOriginalUserMessages(),
+            ...(instructions !== undefined ? { instructions } : {}),
+          },
+          undefined,
+          () => this.assertExecutionReady(),
+        );
         if (result.outcome === 'compacted') {
           this.notice = '上下文已压缩';
         } else if (result.outcome === 'emergency_fallback') {
@@ -367,14 +448,221 @@ export class ChatSessionController {
         } else {
           this.notice = '上下文压缩失败，请稍后重试';
         }
-      } catch {
-        this.notice = '上下文压缩失败，请稍后重试';
+      } catch (error) {
+        const publicError = toPublicError(error);
+        if (publicError.code === 'archive_io_uncertain') {
+          executionError = publicError;
+        } else {
+          this.notice = '上下文压缩失败，请稍后重试';
+        }
       }
     } finally {
-      this.status = previousStatus;
-      this.lastError = previousLastError;
+      if (executionError === undefined) {
+        this.status = previousStatus;
+        this.lastError = previousLastError;
+      } else {
+        this.status = 'error';
+        this.lastError = executionError;
+      }
     }
     yield this.createStateChangedEvent();
+  }
+
+  async *submitSkillInvocation(
+    invocation: SkillInvocation,
+    definition: SkillDefinition,
+    options: SubmitUserTextOptions = {},
+  ): AsyncGenerator<ChatSessionEvent, SkillInvocationSubmissionResult, undefined> {
+    if (this.status === 'streaming') {
+      const message = 'Cannot submit a Skill while another response is streaming.';
+      this.lastError = { code: 'provider_error', message, retryable: false };
+      yield this.createStateChangedEvent();
+      return { status: 'rejected', message };
+    }
+    if (
+      definition.execution !== 'isolated' ||
+      definition.name !== invocation.name ||
+      definition.source.sourceId !== invocation.sourceId ||
+      definition.packageHash !== invocation.packageHash
+    ) {
+      const message = 'Skill invocation does not match the pinned isolated definition.';
+      this.status = 'error';
+      this.lastError = { code: 'provider_error', message, retryable: false };
+      yield this.createStateChangedEvent();
+      return { status: 'rejected', message };
+    }
+    try {
+      this.assertExecutionReady();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Skill execution is unavailable.';
+      this.status = 'error';
+      this.lastError = toPublicError(error);
+      yield this.createStateChangedEvent();
+      return { status: 'rejected', message };
+    }
+
+    let pending = this.pendingSkillTurns.get(invocation.skillRunId);
+    if (pending !== undefined && !matchesPendingSkillTurn(pending, invocation, definition)) {
+      const message = 'Skill transaction identity conflicts with a pending invocation.';
+      this.status = 'error';
+      this.lastError = { code: 'provider_error', message, retryable: false };
+      yield this.createStateChangedEvent();
+      return { status: 'rejected', message };
+    }
+
+    try {
+      this.skillSessionRuntime?.beginExplicitChild({
+        skillRunId: invocation.skillRunId,
+        name: definition.name,
+        packageHash: definition.packageHash,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Isolated Skill execution is unavailable.';
+      this.status = 'error';
+      this.lastError = toPublicError(error);
+      yield this.createStateChangedEvent();
+      return { status: 'rejected', message };
+    }
+    let explicitChildEnded = false;
+    const endExplicitChild = (): void => {
+      if (explicitChildEnded) return;
+      explicitChildEnded = true;
+      this.skillSessionRuntime?.endExplicitChild(invocation.skillRunId);
+    };
+
+    const abortController = new AbortController();
+    const signal =
+      options.signal === undefined ? abortController.signal : AbortSignal.any([options.signal, abortController.signal]);
+    const runId = invocation.skillRunId;
+    this.activeRunId = runId;
+    this.activeAbortController = abortController;
+    this.acceptingSteers = true;
+    this.pendingSteers = [];
+    this.turnSteers = [];
+    this.status = 'streaming';
+    this.lastError = undefined;
+    this.draft = {
+      id: this.createIdFn('draft'),
+      visibleText: '',
+      thinkingText: '',
+      activity: { type: 'thinking' },
+    };
+    yield this.createStateChangedEvent();
+
+    try {
+      if (pending === undefined) {
+        const controller = this.skillRunController;
+        if (controller === undefined) {
+          const message = 'Isolated Skill execution is unavailable in this session.';
+          this.status = 'error';
+          this.lastError = { code: 'provider_error', message, retryable: false };
+          this.draft = undefined;
+          endExplicitChild();
+          yield this.createStateChangedEvent();
+          return { status: 'rejected', message };
+        }
+
+        const userMessage = createSkillUiMessage('user', invocation.skillRunId, invocation.uiText, this.now());
+        const generator = controller.run({
+          skillRunId: invocation.skillRunId,
+          definition,
+          parentMessages: this.providerContext.map(cloneProviderMessage),
+          invocation: {
+            role: 'user',
+            content: invocation.providerContent,
+            provenance: 'skill-invocation',
+            uiText: invocation.uiText,
+          },
+          mode: this.currentMode,
+          ...(options.resumeSkillRun ? { resume: true } : {}),
+          signal,
+          consumeSteer: () => this.pendingSteers.splice(0),
+          assertCanExecute: () => this.assertExecutionReady(),
+          ...(this.readSkillResource === undefined
+            ? {}
+            : { readSkillResource: (input) => this.readSkillResource!(definition, input) }),
+        });
+        let result: SkillRunControllerResult;
+        while (true) {
+          const next = await generator.next();
+          if (next.done) {
+            result = next.value;
+            break;
+          }
+          const stateEvent = await this.applyAgentLoopEvent(next.value, userMessage);
+          if (stateEvent !== undefined) yield stateEvent;
+        }
+        const activity = result.activity;
+        if (activity === undefined) {
+          const message =
+            result.status === 'failed' ? result.message : 'Isolated Skill ended without a durable terminal result.';
+          this.status = signal.aborted ? 'stopped' : 'error';
+          this.lastError = signal.aborted
+            ? undefined
+            : {
+                code:
+                  result.status === 'failed' && result.code === 'archive_limit' ? 'archive_limit' : 'provider_error',
+                message,
+                retryable: false,
+              };
+          this.draft = undefined;
+          endExplicitChild();
+          yield this.createStateChangedEvent();
+          return { status: 'rejected', message };
+        }
+        pending = createPendingSkillTurn(invocation, definition, result, activity);
+        this.pendingSkillTurns.set(invocation.skillRunId, pending);
+      }
+
+      const commitStatus = await this.commitPendingSkillTurn(pending);
+      if (commitStatus === 'committed') {
+        this.pendingSkillTurns.delete(invocation.skillRunId);
+        this.publishPendingSkillTurn(pending);
+        endExplicitChild();
+        yield this.createStateChangedEvent();
+        return { status: 'committed', result: pending.result };
+      }
+      if (signal.aborted && pending.result.status !== 'stopped' && commitStatus === 'not_committed') {
+        this.draft = undefined;
+        this.status = 'stopped';
+        this.lastError = undefined;
+        endExplicitChild();
+        yield this.createStateChangedEvent();
+        return { status: 'not_committed', result: pending.result };
+      }
+
+      this.draft = undefined;
+      this.status = 'error';
+      this.lastError =
+        commitStatus === 'uncertain'
+          ? new ArchiveIoUncertainError().publicError
+          : {
+              code: 'skill_persistence_not_committed',
+              message: 'Skill turn was not committed; retry with the same invocation identity.',
+              retryable: true,
+            };
+      endExplicitChild();
+      yield this.createStateChangedEvent();
+      return { status: commitStatus, result: pending.result };
+    } catch (error) {
+      this.draft = undefined;
+      this.status = signal.aborted ? 'stopped' : 'error';
+      this.lastError = signal.aborted ? undefined : toPublicError(error);
+      endExplicitChild();
+      yield this.createStateChangedEvent();
+      return {
+        status: 'rejected',
+        message: error instanceof Error ? error.message : 'Isolated Skill execution failed.',
+      };
+    } finally {
+      endExplicitChild();
+      if (this.activeRunId === runId) {
+        this.activeRunId = undefined;
+        this.activeAbortController = undefined;
+        this.acceptingSteers = false;
+        this.pendingSteers = [];
+      }
+    }
   }
 
   async *submitUserText(text: string, options: SubmitUserTextOptions = {}): AsyncIterable<ChatSessionEvent> {
@@ -387,6 +675,15 @@ export class ChatSessionController {
       yield this.createStateChangedEvent();
       return;
     }
+    try {
+      this.assertExecutionReady();
+    } catch (error) {
+      this.status = 'error';
+      this.lastError = toPublicError(error);
+      this.draft = undefined;
+      yield this.createStateChangedEvent();
+      return;
+    }
 
     // 清除上一次切换产生的瞬态通知
     this.notice = undefined;
@@ -396,14 +693,42 @@ export class ChatSessionController {
     this.turnSteers = [];
     const runId = this.createIdFn('run');
     const abortController = new AbortController();
-    const signal = options.signal === undefined
-      ? abortController.signal
-      : AbortSignal.any([options.signal, abortController.signal]);
+    const signal =
+      options.signal === undefined ? abortController.signal : AbortSignal.any([options.signal, abortController.signal]);
     this.activeRunId = runId;
     this.activeAbortController = abortController;
     this.acceptingSteers = true;
 
-    const userMessage = this.createMessage('user', text);
+    this.status = 'streaming';
+    try {
+      if (this.skillSessionRuntime !== undefined) {
+        await this.skillSessionRuntime.beginTopLevelRun({
+          runId,
+          ...(options.skillCatalog === undefined ? {} : { catalog: options.skillCatalog }),
+          mode: this.currentMode,
+          ordinaryToolRegistry: this.toolRegistry ?? createEmptyRegistry(),
+          modelContextTokens: this.contextManager.contextWindow,
+        });
+      }
+      signal.throwIfAborted();
+    } catch (error) {
+      this.status = signal.aborted ? 'stopped' : 'error';
+      this.lastError = signal.aborted ? undefined : toPublicError(error);
+      this.activeRunId = undefined;
+      this.activeAbortController = undefined;
+      this.acceptingSteers = false;
+      this.skillSessionRuntime?.endTopLevelRun(runId);
+      yield this.createStateChangedEvent();
+      return;
+    }
+
+    const providerUserMessage: ProviderTextMessage = {
+      role: 'user',
+      content: text,
+      ...(options.provenance === undefined ? {} : { provenance: options.provenance }),
+      ...(options.uiText === undefined ? {} : { uiText: options.uiText }),
+    };
+    const userMessage = this.createMessage('user', options.uiText ?? text);
     this.messages.push(userMessage);
     this.draft = {
       id: this.createIdFn('draft'),
@@ -411,7 +736,6 @@ export class ChatSessionController {
       thinkingText: '',
       activity: { type: 'thinking' },
     };
-    this.status = 'streaming';
     this.lastError = undefined;
     this.toolActivities = [];
     yield this.createStateChangedEvent();
@@ -450,18 +774,44 @@ export class ChatSessionController {
       );
       this.turnIndex++;
 
+      const resolveSkillEnvironment =
+        this.skillSessionRuntime === undefined
+          ? undefined
+          : (iteration: number) =>
+              this.skillSessionRuntime!.resolveEnvironment({
+                runId,
+                iteration,
+                model: this.config.model,
+                modelContextTokens: this.contextManager.contextWindow,
+                systemPromptInput: {
+                  ...(this.storedPlan === undefined ? {} : { plan: this.storedPlan }),
+                  env: this.envContext,
+                },
+                ...(this.systemPromptRegistry === undefined ? {} : { systemPromptRegistry: this.systemPromptRegistry }),
+                onSystemEstimate: (estimatedTokens) => this.contextManager.setSystemContextEstimate(estimatedTokens),
+              });
+      const firstSkillEnvironment = resolveSkillEnvironment?.(1);
+
       // 在 AgentLoop 前执行工具结果卸载，再由 ContextManager 统一判断自动压缩档位。
       // 当前 userMessage 尚未进入 contextMessages（在 completeTurn/failTurn 才写入），
       // 需显式追加到 originalUserMessages，确保本轮用户请求出现在摘要第 6 节。
-      await this.contextManager.offloadToolResults(this.providerContext, signal);
-      await this.contextManager.compact(this.providerContext, {
-        trigger: 'auto',
-        originalUserMessages: [...this.getOriginalUserMessages(), toProviderMessage(userMessage).content],
-      }, signal);
+      await this.contextManager.offloadToolResults(this.providerContext, signal, () => this.assertExecutionReady());
+      await this.contextManager.compact(
+        this.providerContext,
+        {
+          trigger: 'auto',
+          originalUserMessages: [
+            ...this.getOriginalUserMessages(),
+            providerUserMessage.uiText ?? providerUserMessage.content,
+          ],
+        },
+        signal,
+        () => this.assertExecutionReady(),
+      );
       signal.throwIfAborted();
       const input: AgentLoopInput = {
         contextMessages: [...this.providerContext],
-        userMessage: toProviderMessage(userMessage),
+        userMessage: { ...providerUserMessage },
         mode: this.currentMode,
         ...(reminder.length > 0 ? { reminder } : {}),
         signal,
@@ -483,16 +833,25 @@ export class ChatSessionController {
             maxOutputBytes: this.maxToolOutputBytes,
             ...(signal !== undefined ? { signal } : {}),
             ...(permissionChecker !== undefined ? { permissionChecker } : {}),
+            assertCanExecute: () => this.assertExecutionReady(),
           };
         },
         config: this.agentLoopConfig,
         model: this.config.model,
         thinking: this.config.thinking,
-        ...(this.systemPrompt !== undefined ? { system: this.systemPrompt } : {}),
+        assertCanExecute: () => this.assertExecutionReady(),
+        ...(resolveSkillEnvironment === undefined
+          ? this.systemPrompt === undefined
+            ? {}
+            : { system: this.systemPrompt }
+          : {
+              resolveEnvironment: ({ iteration }: { iteration: number }) =>
+                iteration === 1 ? firstSkillEnvironment! : resolveSkillEnvironment(iteration),
+            }),
       };
 
       for await (const event of runAgentLoop(input, deps)) {
-        const stateEvent = await this.applyAgentLoopEvent(event, userMessage);
+        const stateEvent = await this.applyAgentLoopEvent(event, userMessage, providerUserMessage);
         if (stateEvent !== undefined) {
           yield stateEvent;
         }
@@ -500,9 +859,9 @@ export class ChatSessionController {
     } catch (error) {
       this.acceptingSteers = false;
       if (signal.aborted) {
-        await this.completeTurn(userMessage, '', [], 'stopped');
+        await this.completeTurn(userMessage, providerUserMessage, '', [], 'stopped');
       } else {
-        this.failTurn(userMessage, toPublicError(error));
+        this.failTurn(userMessage, providerUserMessage, toPublicError(error));
       }
       yield this.createStateChangedEvent();
     } finally {
@@ -512,12 +871,14 @@ export class ChatSessionController {
         this.acceptingSteers = false;
         this.pendingSteers = [];
       }
+      this.skillSessionRuntime?.endTopLevelRun(runId);
     }
   }
 
   private async applyAgentLoopEvent(
     event: AgentLoopEvent,
     userMessage: ChatMessage,
+    providerUserMessage: ProviderTextMessage = toProviderUserMessage(userMessage),
   ): Promise<ChatSessionEvent | undefined> {
     switch (event.type) {
       case 'text.delta': {
@@ -569,35 +930,86 @@ export class ChatSessionController {
         this._turnCompletionTokens += event.completionTokens ?? 0;
         return undefined;
 
-      case 'loop.retrying':
-        {
-          const draft = this.requireDraft();
-          this.draft = {
-            ...draft,
-            activity: {
-              type: 'retry',
-              attempt: event.attempt,
-              maxRetries: event.maxRetries,
-              delayMs: event.delayMs,
-            },
-          };
-          return this.createStateChangedEvent();
-        }
+      case 'loop.retrying': {
+        const draft = this.requireDraft();
+        this.draft = {
+          ...draft,
+          activity: {
+            type: 'retry',
+            attempt: event.attempt,
+            maxRetries: event.maxRetries,
+            delayMs: event.delayMs,
+          },
+        };
+        return this.createStateChangedEvent();
+      }
 
       case 'steer.consumed':
         return undefined;
+
+      case 'skill.run.thinking': {
+        const draft = this.requireDraft();
+        this.draft = { ...draft, thinkingText: `${draft.thinkingText}${event.delta}` };
+        return this.createStateChangedEvent();
+      }
+
+      case 'skill.run.iteration': {
+        const draft = this.requireDraft();
+        this.draft = { ...draft, visibleText: '', thinkingText: '', activity: { type: 'thinking' } };
+        return this.createStateChangedEvent();
+      }
+
+      case 'skill.run.text': {
+        const draft = this.requireDraft();
+        this.draft = { ...draft, visibleText: `${draft.visibleText}${event.delta}` };
+        return this.createStateChangedEvent();
+      }
+
+      case 'skill.run.tool': {
+        if (event.phase === 'completed') return undefined;
+        const draft = this.requireDraft();
+        this.draft = { ...draft, activity: { type: 'tool', toolName: event.toolName } };
+        return this.createStateChangedEvent();
+      }
+
+      case 'skill.run.retry': {
+        const draft = this.requireDraft();
+        this.draft = {
+          ...draft,
+          activity: {
+            type: 'retry',
+            attempt: event.attempt,
+            maxRetries: event.maxRetries,
+            delayMs: event.delayMs,
+          },
+        };
+        return this.createStateChangedEvent();
+      }
+
+      case 'skill.run.history':
+      case 'skill.run.token':
+      case 'skill.run.summarizing':
+        return undefined;
+
+      case 'skill.run.started':
+      case 'skill.run.completed':
+      case 'skill.run.failed':
+      case 'skill.run.stopped': {
+        if (event.activity === undefined) return undefined;
+        if (!this.activities.some((activity) => activity.id === event.activity!.recordId)) {
+          this.activities.push(toChatSkillRunActivity(event.activity));
+        }
+        return this.createStateChangedEvent();
+      }
 
       case 'loop.completed':
         this.acceptingSteers = false;
         await this.completeTurn(
           userMessage,
+          providerUserMessage,
           event.finalText,
           event.turnMessages,
-          event.reason === 'cancelled'
-            ? 'stopped'
-            : event.reason === 'max_iterations'
-              ? 'max_iterations'
-              : undefined,
+          event.reason === 'cancelled' ? 'stopped' : event.reason === 'max_iterations' ? 'max_iterations' : undefined,
         );
         return this.createStateChangedEvent();
 
@@ -609,7 +1021,7 @@ export class ChatSessionController {
         if (event.error.code === 'provider_error' && isInputTooLongMessage(event.error.message)) {
           this.notice = '上下文过长，请使用 /compact 压缩后继续';
         }
-        this.failTurn(userMessage, event.error);
+        this.failTurn(userMessage, providerUserMessage, event.error);
         return this.createStateChangedEvent();
       }
 
@@ -635,11 +1047,12 @@ export class ChatSessionController {
     if (this.permissionManager === undefined) return this.permissionChecker;
     const manager = this.permissionManager;
     return {
-      check: async (input) => (
-        await manager.preflight(input, {
-          ...(this.activeRunId !== undefined ? { activeRunId: this.activeRunId } : {}),
-        })
-      ).decision,
+      check: async (input) =>
+        (
+          await manager.preflight(input, {
+            ...(this.activeRunId !== undefined ? { activeRunId: this.activeRunId } : {}),
+          })
+        ).decision,
       addSessionRule: (rule) => {
         const ruleText = rule.argPattern === undefined ? rule.toolName : `${rule.toolName}(${rule.argPattern})`;
         void manager.addSessionRule({ rule: ruleText, action: rule.action });
@@ -652,12 +1065,83 @@ export class ChatSessionController {
     };
   }
 
+  private async commitPendingSkillTurn(pending: PendingSkillTurn): Promise<ArchiveCommitStatus> {
+    const archive = this.sessionArchive;
+    if (archive === undefined) return 'committed';
+    if (archive.appendSkillTurnEnvelope === undefined) return 'not_committed';
+    try {
+      archive.assertReady?.();
+      const result = await archive.appendSkillTurnEnvelope(pending.envelope);
+      if (!isArchiveCommitResult(result)) {
+        throw new Error('Skill turn persistence returned an invalid commit result.');
+      }
+      if (result.status === 'committed') {
+        try {
+          archive.assertReady?.();
+        } catch {
+          return 'uncertain';
+        }
+      }
+      return result.status;
+    } catch (error) {
+      if (error instanceof ArchiveIoUncertainError || archive.state === 'archive_io_uncertain') {
+        return 'uncertain';
+      }
+      return 'not_committed';
+    }
+  }
+
+  private publishPendingSkillTurn(pending: PendingSkillTurn): void {
+    const providerMessages = pending.providerMessages.map(cloneProviderMessage);
+    this.messages.push(cloneMessage(pending.userMessage), cloneMessage(pending.assistantMessage));
+    this.contextMessages.push(cloneMessage(pending.userMessage), cloneMessage(pending.assistantMessage));
+    this.providerContext.push(...providerMessages);
+    this.contextManager.onMessagesAppended(providerMessages);
+    this.activities.push(toChatSessionActivity(pending.envelope.result));
+    this.turnIndex++;
+    this.toolActivities = [];
+    this.turnSteers = [];
+    this.draft = undefined;
+    switch (pending.result.status) {
+      case 'completed':
+        this.status = 'idle';
+        this.lastError = undefined;
+        break;
+      case 'stopped':
+        this.status = 'stopped';
+        this.lastError = undefined;
+        break;
+      case 'failed':
+        this.status = 'error';
+        this.lastError = {
+          code: pending.result.code === 'archive_limit' ? 'archive_limit' : 'provider_error',
+          message: pending.result.message,
+          retryable: false,
+        };
+        break;
+    }
+  }
+
+  private async persistSessionActivity(activity: SessionArchiveActivity): Promise<void> {
+    const archive = this.sessionArchive;
+    if (archive?.appendActivity === undefined) return;
+    archive.assertReady?.();
+    const result = await archive.appendActivity(activity);
+    if (result === undefined) return;
+    if (!isArchiveCommitResult(result)) {
+      throw new Error('Session activity persistence returned an invalid commit result.');
+    }
+    if (result.status !== 'committed') throw new SessionActivityCommitError(result.status);
+  }
+
   private async completeTurn(
     userMessage: ChatMessage,
+    providerUserMessage: ProviderTextMessage,
     finalText: string,
     turnMessages: ProviderChatMessage[],
     finishReason: string | undefined,
   ): Promise<void> {
+    if (finishReason !== 'stopped') this.assertExecutionReady();
     const completionTokens = this._turnCompletionTokens;
     this._turnCompletionTokens = 0;
     // 构建 assistant message，包含 tool_use parts + text part
@@ -673,29 +1157,33 @@ export class ChatSessionController {
         ...(finishReason !== undefined ? { finishReason } : {}),
       },
     };
-    this.messages.push(assistantMessage);
-    this.contextMessages.push(userMessage, assistantMessage);
-
     const appendedMessages: ProviderChatMessage[] = [
-      toProviderMessage(userMessage),
+      { ...providerUserMessage },
       ...turnMessages,
       { role: 'assistant', content: finalText },
     ];
-    this.providerContext.push(...appendedMessages);
-    this.contextManager.onMessagesAppended(appendedMessages);
-
     if (this.sessionArchive !== undefined) {
-      try {
+      if (finishReason === 'stopped') {
+        try {
+          await this.sessionArchive.append(appendedMessages);
+        } catch (error) {
+          console.warn('[SessionArchive] 会话存档失败', error);
+        }
+      } else {
+        this.assertExecutionReady();
         await this.sessionArchive.append(appendedMessages);
-      } catch (error) {
-        console.warn('[SessionArchive] 会话存档失败', error);
+        this.assertExecutionReady();
       }
     }
+    this.messages.push(assistantMessage);
+    this.contextMessages.push(userMessage, assistantMessage);
+    this.providerContext.push(...appendedMessages);
+    this.contextManager.onMessagesAppended(appendedMessages);
     if (this.autoNoteWriter !== undefined) {
       try {
         void this.autoNoteWriter
           .maybeUpdate({
-            userText: formatAutoNoteInput(toProviderMessage(userMessage).content, this.turnSteers),
+            userText: formatAutoNoteInput(providerUserMessage.uiText ?? providerUserMessage.content, this.turnSteers),
             assistantText: finalText,
             completionTokens,
           })
@@ -716,11 +1204,11 @@ export class ChatSessionController {
     this.lastError = undefined;
   }
 
-  private failTurn(userMessage: ChatMessage, error: PublicError): void {
+  private failTurn(userMessage: ChatMessage, providerUserMessage: ProviderTextMessage, error: PublicError): void {
     this._turnCompletionTokens = 0;
     if (!this.contextMessages.some((message) => message.id === userMessage.id)) {
       this.contextMessages.push(userMessage);
-      const appendedMessages: ProviderChatMessage[] = [toProviderMessage(userMessage)];
+      const appendedMessages: ProviderChatMessage[] = [{ ...providerUserMessage }];
       this.providerContext.push(...appendedMessages);
       this.contextManager.onMessagesAppended(appendedMessages);
     }
@@ -791,6 +1279,81 @@ export class ChatSessionController {
 
     return state;
   }
+}
+
+function createPendingSkillTurn(
+  invocation: SkillInvocation,
+  definition: SkillDefinition,
+  result: SkillRunControllerResult,
+  activity: NonNullable<SkillRunControllerResult['activity']>,
+): PendingSkillTurn {
+  const summaryText = skillResultSummary(definition.name, result);
+  const invocationMessage: SkillTurnEnvelopeInput['invocation'] = {
+    role: 'user',
+    content: invocation.providerContent,
+    provenance: 'skill-invocation',
+    uiText: invocation.uiText,
+  };
+  const summaryMessage: SkillTurnEnvelopeInput['summary'] = {
+    role: 'assistant',
+    content: summaryText,
+    provenance: 'skill-result',
+    uiText: summaryText,
+  };
+  const envelope: SkillTurnEnvelopeInput = {
+    schemaVersion: 1,
+    transactionId: invocation.skillRunId,
+    invocation: invocationMessage,
+    summary: summaryMessage,
+    result: activity,
+  };
+  return {
+    invocation: Object.freeze({ ...invocation, argv: Object.freeze([...invocation.argv]) }),
+    definitionSourceId: definition.source.sourceId,
+    definitionPackageHash: definition.packageHash,
+    envelope,
+    userMessage: createSkillUiMessage('user', invocation.skillRunId, invocation.uiText, activity.createdAt),
+    assistantMessage: createSkillUiMessage('assistant', invocation.skillRunId, summaryText, activity.createdAt),
+    providerMessages: [invocationMessage, summaryMessage],
+    result,
+  };
+}
+
+function skillResultSummary(name: string, result: SkillRunControllerResult): string {
+  switch (result.status) {
+    case 'completed':
+      return result.summary;
+    case 'failed':
+      return `Skill ${name} failed: ${result.message}`;
+    case 'stopped':
+      return `Skill ${name} stopped: ${result.reason}`;
+  }
+}
+
+function createSkillUiMessage(role: MessageRole, transactionId: string, text: string, createdAt: number): ChatMessage {
+  return {
+    id: `skill-${role === 'user' ? 'user' : 'assistant'}-${transactionId}`,
+    role,
+    parts: [{ type: 'text', text }],
+    createdAt,
+  };
+}
+
+function matchesPendingSkillTurn(
+  pending: PendingSkillTurn,
+  invocation: SkillInvocation,
+  definition: SkillDefinition,
+): boolean {
+  return (
+    pending.invocation.skillRunId === invocation.skillRunId &&
+    pending.invocation.name === invocation.name &&
+    pending.invocation.sourceId === invocation.sourceId &&
+    pending.invocation.packageHash === invocation.packageHash &&
+    pending.invocation.providerContent === invocation.providerContent &&
+    pending.invocation.uiText === invocation.uiText &&
+    pending.definitionSourceId === definition.source.sourceId &&
+    pending.definitionPackageHash === definition.packageHash
+  );
 }
 
 // ─── 辅助函数 ─────────────────────────────────────────────────────────
@@ -868,7 +1431,57 @@ function toChatSessionActivity(activity: SessionArchiveActivity): ChatSessionAct
         findingCount: reviewFindingCount(activity.content),
         createdAt: activity.createdAt,
       };
+    case 'skill.activated':
+    case 'skill.updated':
+    case 'skill.deactivated':
+    case 'skill.invalidated':
+    case 'skill.run.started':
+    case 'skill.run.completed':
+    case 'skill.run.failed':
+    case 'skill.run.stopped':
+      return {
+        id: activity.recordId,
+        type: 'skill',
+        event: activity.type,
+        name: activity.name,
+        sourceId: activity.sourceId,
+        packageHash: activity.packageHash,
+        createdAt: activity.createdAt,
+      };
   }
+}
+
+function toChatSkillRunActivity(activity: SkillRunCommittedActivity): ChatSessionActivity {
+  return {
+    id: activity.recordId,
+    type: 'skill',
+    event: activity.type,
+    name: activity.name,
+    sourceId: activity.sourceId,
+    packageHash: activity.packageHash,
+    createdAt: activity.createdAt,
+  };
+}
+
+function toProviderUserMessage(message: ChatMessage): ProviderTextMessage {
+  const providerMessage = toProviderMessage(message);
+  if (providerMessage.role !== 'user') {
+    throw new Error('Expected a user message for Provider submission.');
+  }
+  return providerMessage;
+}
+
+class SessionActivityCommitError extends Error {
+  constructor(readonly status: Exclude<ArchiveCommitStatus, 'committed'>) {
+    super(status === 'not_committed' ? 'Session activity was not committed.' : 'Session activity commit is uncertain.');
+    this.name = 'SessionActivityCommitError';
+  }
+}
+
+function isArchiveCommitResult(value: unknown): value is ArchiveCommitResult {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const status = (value as { status?: unknown }).status;
+  return status === 'committed' || status === 'not_committed' || status === 'uncertain';
 }
 
 function reviewSummary(content: unknown): string {

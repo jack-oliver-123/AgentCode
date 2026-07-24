@@ -23,53 +23,59 @@ const OPTIONS: readonly Option[] = [
   { label: '[4] 拒绝', key: '4', response: { action: 'deny' } },
 ];
 
-export function PermissionPrompt({ toolName, description, onRespond, active = true }: PermissionPromptProps): ReactElement {
+export function PermissionPrompt({
+  toolName,
+  description,
+  onRespond,
+  active = true,
+}: PermissionPromptProps): ReactElement {
   const [selected, setSelected] = useState(0);
 
-  useInput((input, key) => {
-    // 数字键直接选择
-    for (const option of OPTIONS) {
-      if (input === option.key) {
-        onRespond(option.response);
+  useInput(
+    (input, key) => {
+      // 数字键直接选择
+      for (const option of OPTIONS) {
+        if (input === option.key) {
+          onRespond(option.response);
+          return;
+        }
+      }
+
+      // 方向键选择
+      if (key.upArrow) {
+        setSelected((prev) => (prev > 0 ? prev - 1 : OPTIONS.length - 1));
         return;
       }
-    }
-
-    // 方向键选择
-    if (key.upArrow) {
-      setSelected((prev) => (prev > 0 ? prev - 1 : OPTIONS.length - 1));
-      return;
-    }
-    if (key.downArrow) {
-      setSelected((prev) => (prev < OPTIONS.length - 1 ? prev + 1 : 0));
-      return;
-    }
-
-    // Enter 确认当前选中
-    if (key.return) {
-      const opt = OPTIONS[selected];
-      if (opt !== undefined) {
-        onRespond(opt.response);
+      if (key.downArrow) {
+        setSelected((prev) => (prev < OPTIONS.length - 1 ? prev + 1 : 0));
+        return;
       }
-      return;
-    }
 
-    // Escape 拒绝
-    if (key.escape) {
-      onRespond({ action: 'deny' });
-    }
-  }, { isActive: active });
+      // Enter 确认当前选中
+      if (key.return) {
+        const opt = OPTIONS[selected];
+        if (opt !== undefined) {
+          onRespond(opt.response);
+        }
+        return;
+      }
+
+      // Escape 拒绝
+      if (key.escape) {
+        onRespond({ action: 'deny' });
+      }
+    },
+    { isActive: active },
+  );
 
   return (
-    <Box flexDirection="column" borderStyle="single" borderColor="blue" paddingX={1}>
+    <Box flexDirection="column" flexShrink={0} borderStyle="single" borderColor="blue" paddingX={1}>
       <Text color="blue" bold>
         ⚡ 权限请求
       </Text>
-      <Box marginY={1} flexDirection="column">
-        <Text>
-          工具: <Text color="white" bold>{toolName}</Text>
-        </Text>
-        <Text>{description}</Text>
+      <Box flexDirection="column">
+        <Text wrap="truncate-end">工具: {singleLine(toolName)}</Text>
+        <Text wrap="truncate-end">{singleLine(description)}</Text>
       </Box>
       <Box flexDirection="column">
         {OPTIONS.map((option, index) => (
@@ -82,4 +88,8 @@ export function PermissionPrompt({ toolName, description, onRespond, active = tr
       <Text color="gray">↑↓ 选择 · Enter 确认 · 1-4 快捷键 · Esc 拒绝</Text>
     </Box>
   );
+}
+
+function singleLine(value: string): string {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, ' ');
 }

@@ -158,6 +158,47 @@ describe('buildSystemPrompt - 幂等性', () => {
   });
 });
 
+describe('buildSystemPrompt - dynamic Skill modules', () => {
+  it('places catalog and active SOP after core constraints and before task instructions', () => {
+    const registry: SystemPromptModule[] = [
+      { id: 'identity', order: 100, content: 'IDENTITY' },
+      { id: 'constraints', order: 200, content: 'CONSTRAINTS' },
+      { id: 'task-mode', order: 250, content: 'TASK INSTRUCTIONS' },
+    ];
+
+    const result = buildSystemPrompt(
+      baseInput({
+        skills: {
+          catalog: 'SKILL CATALOG',
+          active: 'ACTIVE SOP',
+        },
+      }),
+      registry,
+    );
+
+    expect(result.system).toBe(
+      'IDENTITY\n\nCONSTRAINTS\n\nSKILL CATALOG\n\nACTIVE SOP\n\nTASK INSTRUCTIONS',
+    );
+  });
+
+  it('reports the system estimate from the same injected estimator used for prompt budgets', () => {
+    const result = buildSystemPrompt(
+      baseInput({ tokenEstimator: (text) => text.length + 7 }),
+      [{ id: 'base', order: 100, content: '12345' }],
+    );
+
+    expect(result.estimatedSystemTokens).toBe(12);
+  });
+
+  it('does not retain stale Skill content when the next build omits it', () => {
+    const withSkill = buildSystemPrompt(baseInput({ skills: { active: 'OLD SOP' } }));
+    const withoutSkill = buildSystemPrompt(baseInput());
+
+    expect(withSkill.system).toContain('OLD SOP');
+    expect(withoutSkill.system).not.toContain('OLD SOP');
+  });
+});
+
 // ─── AC13: env 上下文注入 reminder ────────────────────────────────────────
 
 describe('buildSystemPrompt - env 上下文', () => {

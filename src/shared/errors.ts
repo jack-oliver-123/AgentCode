@@ -5,6 +5,11 @@ export type PublicErrorCode =
   | 'rate_limit'
   | 'provider_error'
   | 'protocol_error'
+  | 'archive_io_uncertain'
+  | 'queue_io_uncertain'
+  | 'skill_persistence_not_committed'
+  | 'archive_limit'
+  | 'unsupported_skill_model'
   | 'unknown_error';
 
 export interface PublicError {

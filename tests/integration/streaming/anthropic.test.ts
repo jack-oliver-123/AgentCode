@@ -68,6 +68,40 @@ describe('AnthropicProvider', () => {
     }
   });
 
+  it('strips Skill provenance and uiText from the Anthropic wire payload', async () => {
+    const server = await createMockSseServer({
+      chunks: [
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ],
+    });
+    try {
+      const provider = new AnthropicProvider({ config: createAnthropicConfig({ baseUrl: `${server.url}/v1` }) });
+      await collectProviderEvents(
+        provider.stream({
+          model: 'claude-opus-4-8',
+          messages: [
+            {
+              role: 'user',
+              content: '<skill-invocation>bound arguments</skill-invocation>',
+              provenance: 'skill-invocation',
+              uiText: '/skill test --fast',
+            },
+            { role: 'assistant', content: 'done', provenance: 'skill-result', uiText: 'done' },
+          ],
+          thinking: { enabled: false },
+        }),
+      );
+
+      expect(JSON.parse(server.requests[0]?.body ?? '{}').messages).toEqual([
+        { role: 'user', content: '<skill-invocation>bound arguments</skill-invocation>' },
+        { role: 'assistant', content: 'done' },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('maps tool declarations to Anthropic Messages request bodies', async () => {
     const server = await createMockSseServer({
       chunks: [
@@ -588,6 +622,44 @@ describe('AnthropicProvider', () => {
     } finally {
       await server.close();
     }
+  });
+
+  it('cancels the response reader when the transport does not bind its body to the request signal', async () => {
+    const abortController = new AbortController();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n',
+          ),
+        );
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const provider = new AnthropicProvider({
+      config: createAnthropicConfig({ request: { timeoutMs: 50, headers: {} } }),
+      fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+    });
+    const iterator = provider
+      .stream({
+        model: 'claude-opus-4-8',
+        messages: [{ role: 'user', content: 'Hello' }],
+        thinking: { enabled: false },
+        signal: abortController.signal,
+      })
+      [Symbol.asyncIterator]();
+
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'response.start' } });
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'content.delta', delta: 'partial' } });
+    abortController.abort();
+
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'response.error', error: { code: 'network_error', retryable: false } },
+    });
+    expect(cancelled).toBe(true);
   });
 
   it('emits a public error for invalid JSON stream events', async () => {

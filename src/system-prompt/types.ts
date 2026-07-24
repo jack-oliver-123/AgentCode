@@ -12,6 +12,15 @@ export interface SystemPromptModule {
   content: string;
 }
 
+export type PromptTokenEstimator = (content: string) => number;
+
+export interface SystemPromptSkillContext {
+  /** Metadata-only catalog disclosure. */
+  catalog?: string;
+  /** Full active Skill blocks rendered from the current run snapshot. */
+  active?: string;
+}
+
 // ─── 环境上下文 ─────────────────────────────────────────────────────────
 
 /** 运行环境上下文 */
@@ -46,6 +55,10 @@ export interface SystemPromptBuildInput {
   disabled?: string[];
   /** reminder 频率控制间隔 N，默认 4，最小 1 */
   reminderInterval?: number;
+  /** Per-request Skill modules; omitted fields are rebuilt as empty. */
+  skills?: SystemPromptSkillContext;
+  /** Shared estimator used by prompt budget tests and ContextManager handoff. */
+  tokenEstimator?: PromptTokenEstimator;
 }
 
 /** 系统提示构建器输出 */
@@ -54,6 +67,8 @@ export interface SystemPromptBuildOutput {
   system: string;
   /** 当前轮 system-reminder 文本（可能为空） */
   reminder: string;
+  /** Estimated tokens for exactly the returned system string. */
+  estimatedSystemTokens: number;
 }
 
 /** 系统提示构建器函数签名 */

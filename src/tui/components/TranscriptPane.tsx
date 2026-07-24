@@ -64,6 +64,25 @@ function formatActivity(activity: ChatSessionActivity): string {
       return '■ Run stopped';
     case 'review':
       return `◆ Review: ${activity.findingCount} finding(s) · ${activity.summary}`;
+    case 'skill':
+      switch (activity.event) {
+        case 'skill.activated':
+          return `Skill activated: ${activity.name}`;
+        case 'skill.updated':
+          return `Skill updated: ${activity.name}`;
+        case 'skill.deactivated':
+          return `Skill deactivated: ${activity.name}`;
+        case 'skill.invalidated':
+          return `Skill unavailable after reload: ${activity.name}`;
+        case 'skill.run.started':
+          return `Skill run started: ${activity.name}`;
+        case 'skill.run.completed':
+          return `Skill result: ${activity.name} completed`;
+        case 'skill.run.failed':
+          return `Skill run failed: ${activity.name}`;
+        case 'skill.run.stopped':
+          return `Skill run stopped: ${activity.name}`;
+      }
   }
 }
 

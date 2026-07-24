@@ -208,7 +208,7 @@ export function InputPane({
     : 'Enter send · Tab complete · Shift+Tab mode';
 
   return (
-    <Box flexDirection="column" aria-role="textbox" aria-state={{ disabled: false }}>
+    <Box flexDirection="column" flexShrink={0} aria-role="textbox" aria-state={{ disabled: false }}>
       {candidates.length > 0 ? (
         <Box flexDirection="column" marginBottom={1}>
           <Text color="blue">Commands</Text>

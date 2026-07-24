@@ -3,8 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-import { SessionArchive } from '../../../src/session/SessionArchive.js';
 import type { ChatMessage as ProviderChatMessage } from '../../../src/providers/types.js';
+import {
+  SessionArchive,
+  type SessionArchiveFileIo,
+  type SkillSessionArchiveActivity,
+  type SkillTurnEnvelopeInput,
+} from '../../../src/session/SessionArchive.js';
 
 describe('SessionArchive', () => {
   it('AC3: 按 JSONL 追加完整消息 schema，并只给文本消息写入 _ui', async () => {
@@ -194,4 +199,501 @@ describe('SessionArchive', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('以稳定 recordId 严格追加全部 shared/run Skill activity，并幂等去重', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-skill-activities-'));
+    const sessionsDir = join(root, '.agentcode', 'sessions');
+    const activities = createSkillActivities();
+    try {
+      const archive = new SessionArchive({
+        sessionsDir,
+        now: () => 100,
+        randomHex: () => 'ac71',
+      });
+
+      for (const activity of activities) {
+        await expect(archive.appendActivity(activity)).resolves.toEqual({ status: 'committed' });
+      }
+      const first = activities[0]!;
+      await expect(
+        archive.appendActivity({
+          createdAt: first.createdAt,
+          packageHash: first.packageHash,
+          sourceId: first.sourceId,
+          name: first.name,
+          recordId: first.recordId,
+          type: 'skill.activated',
+        }),
+      ).resolves.toEqual({ status: 'committed' });
+
+      const lines = (await readFile(archive.filePath, 'utf8')).trimEnd().split('\n').map((line) => JSON.parse(line));
+      expect(lines).toHaveLength(activities.length);
+      expect(lines.map((line) => line._activity)).toEqual(activities.map((activity) => activity.type));
+      expect(lines.every((line) => line.schemaVersion === 1 && line.recordId.length > 0)).toBe(true);
+      expect(archive.state).toBe('ready');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('把 isolated invocation、summary 和 result 原子写成单个 skill-turn envelope', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-skill-turn-'));
+    const sessionsDir = join(root, '.agentcode', 'sessions');
+    const envelope = createSkillTurnEnvelope();
+    try {
+      const archive = new SessionArchive({
+        sessionsDir,
+        now: () => 101,
+        randomHex: () => 'ac72',
+      });
+
+      await expect(archive.appendSkillTurnEnvelope(envelope)).resolves.toEqual({ status: 'committed' });
+      await expect(archive.appendSkillTurnEnvelope(envelope)).resolves.toEqual({ status: 'committed' });
+
+      const bytes = await readFile(archive.filePath);
+      expect(bytes.at(-1)).toBe(0x0a);
+      const lines = bytes.toString('utf8').trimEnd().split('\n');
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({
+        _record: 'skill-turn',
+        schemaVersion: 1,
+        transactionId: 'skill-tx-1',
+        invocation: {
+          role: 'user',
+          content: '<skill-invocation name="test">--fast</skill-invocation>',
+          provenance: 'skill-invocation',
+          uiText: '/skill test --fast',
+        },
+        summary: {
+          role: 'assistant',
+          content: 'Tests passed.',
+          provenance: 'skill-result',
+        },
+        result: {
+          type: 'skill.run.completed',
+          skillRunId: 'skill-run-1',
+          childArchiveRef: 'archive/skill-run-1.jsonl',
+        },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('在每个 byte offset 的 torn write 后只返回 not_committed，并清除 torn tail', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-byte-fault-'));
+    const baselineDir = join(root, 'baseline', '.agentcode', 'sessions');
+    const activity: SkillSessionArchiveActivity = {
+      type: 'skill.activated',
+      recordId: 'r',
+      name: 'x',
+      sourceId: 's',
+      packageHash: 'a'.repeat(64),
+      createdAt: 1,
+    };
+    try {
+      await mkdir(join(root, 'baseline'), { recursive: true });
+      const baseline = new SessionArchive({
+        sessionsDir: baselineDir,
+        now: () => 1,
+        randomHex: () => 'b000',
+      });
+      await baseline.appendActivity(activity);
+      const recordLength = (await readFile(baseline.filePath)).length;
+
+      const projectRoot = join(root, 'faults');
+      await mkdir(projectRoot, { recursive: true });
+      let currentCut = 0;
+      let failNextWrite = true;
+      const io: Partial<SessionArchiveFileIo> = {
+        write: async (handle, buffer, offset, length, position) => {
+          if (failNextWrite) {
+            failNextWrite = false;
+            if (currentCut > 0) {
+              await handle.write(buffer, offset, Math.min(currentCut, length), position);
+            }
+            throw new Error(`injected write failure at ${currentCut}`);
+          }
+          return handle.write(buffer, offset, length, position);
+        },
+      };
+      const archive = new SessionArchive({
+        sessionsDir: join(projectRoot, '.agentcode', 'sessions'),
+        now: () => 1,
+        randomHex: () => 'b001',
+        io,
+      });
+      for (let cut = 0; cut < recordLength; cut++) {
+        currentCut = cut;
+        failNextWrite = true;
+        await expect(archive.appendActivity(activity)).resolves.toEqual({ status: 'not_committed' });
+        expect(await readFile(archive.filePath)).toHaveLength(0);
+        expect(archive.state).toBe('ready');
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('write 报错但完整目标已落盘时重新 fsync 并判定 committed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-full-write-error-'));
+    let failed = false;
+    const io: Partial<SessionArchiveFileIo> = {
+      write: async (handle, buffer, offset, length, position) => {
+        const result = await handle.write(buffer, offset, length, position);
+        if (!failed) {
+          failed = true;
+          throw new Error('reported failure after full write');
+        }
+        return result;
+      },
+    };
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac73',
+        io,
+      });
+
+      await expect(archive.appendSkillTurnEnvelope(createSkillTurnEnvelope())).resolves.toEqual({ status: 'committed' });
+      expect((await readFile(archive.filePath, 'utf8')).trimEnd().split('\n')).toHaveLength(1);
+      expect(archive.state).toBe('ready');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fsync 报错后按完整目标仲裁，无法重新 fsync 时冻结直到显式 reconcile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-sync-error-'));
+    let syncBlocked = true;
+    const io: Partial<SessionArchiveFileIo> = {
+      sync: async (handle) => {
+        if (syncBlocked) throw new Error('injected fsync failure');
+        await handle.sync();
+      },
+    };
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac74',
+        io,
+      });
+      const envelope = createSkillTurnEnvelope();
+
+      await expect(archive.appendSkillTurnEnvelope(envelope)).resolves.toEqual({ status: 'uncertain' });
+      expect(archive.state).toBe('archive_io_uncertain');
+      await expect(archive.appendSkillTurnEnvelope({ ...envelope, transactionId: 'skill-tx-2' })).resolves.toEqual({
+        status: 'uncertain',
+      });
+      await expect(archive.append([{ role: 'user', content: 'must freeze' }])).rejects.toMatchObject({
+        code: 'archive_io_uncertain',
+      });
+      expect(() => archive.assertReady()).toThrow(/archive_io_uncertain/);
+
+      syncBlocked = false;
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'committed' });
+      expect(archive.state).toBe('ready');
+      expect(() => archive.assertReady()).not.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('仲裁读取失败时返回 uncertain、冻结归档，恢复读取后安全删除 torn tail', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-read-error-'));
+    let writeFailed = false;
+    let readBlocked = true;
+    const io: Partial<SessionArchiveFileIo> = {
+      write: async (handle, buffer, offset, length, position) => {
+        if (!writeFailed) {
+          writeFailed = true;
+          await handle.write(buffer, offset, Math.min(7, length), position);
+          throw new Error('injected partial write');
+        }
+        return handle.write(buffer, offset, length, position);
+      },
+      read: async (handle, buffer, offset, length, position) => {
+        if (writeFailed && readBlocked) throw new Error('injected read failure');
+        return handle.read(buffer, offset, length, position);
+      },
+    };
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac75',
+        io,
+      });
+
+      await expect(archive.appendActivity(createSkillActivities()[0]!)).resolves.toEqual({ status: 'uncertain' });
+      expect(archive.state).toBe('archive_io_uncertain');
+
+      readBlocked = false;
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'not_committed' });
+      expect(await readFile(archive.filePath)).toHaveLength(0);
+      expect(archive.state).toBe('ready');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('torn tail 已截断但 fsync 失败时保持 uncertain，后续 absent 仲裁必须成功 fsync 才返回 not_committed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-truncate-sync-error-'));
+    let writeFailed = false;
+    let readBlocked = true;
+    let syncBlocked = true;
+    let successfulSyncs = 0;
+    const io: Partial<SessionArchiveFileIo> = {
+      write: async (handle, buffer, offset, length, position) => {
+        if (!writeFailed) {
+          writeFailed = true;
+          await handle.write(buffer, offset, Math.min(7, length), position);
+          throw new Error('injected partial write');
+        }
+        return handle.write(buffer, offset, length, position);
+      },
+      read: async (handle, buffer, offset, length, position) => {
+        if (writeFailed && readBlocked) throw new Error('injected read failure');
+        return handle.read(buffer, offset, length, position);
+      },
+      sync: async (handle) => {
+        if (syncBlocked) throw new Error('injected fsync failure');
+        successfulSyncs++;
+        await handle.sync();
+      },
+    };
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac76',
+        io,
+      });
+
+      await expect(archive.appendActivity(createSkillActivities()[0]!)).resolves.toEqual({ status: 'uncertain' });
+      readBlocked = false;
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'uncertain' });
+      expect(await readFile(archive.filePath)).toHaveLength(0);
+      expect(successfulSyncs).toBe(0);
+      expect(archive.state).toBe('archive_io_uncertain');
+
+      syncBlocked = false;
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'not_committed' });
+      expect(successfulSyncs).toBe(1);
+      expect(archive.state).toBe('ready');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('torn tail 的 truncate 失败时保持 uncertain，恢复后再截断并返回 not_committed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-truncate-error-'));
+    let writeFailed = false;
+    let readBlocked = true;
+    let truncateBlocked = true;
+    const io: Partial<SessionArchiveFileIo> = {
+      write: async (handle, buffer, offset, length, position) => {
+        if (!writeFailed) {
+          writeFailed = true;
+          await handle.write(buffer, offset, Math.min(7, length), position);
+          throw new Error('injected partial write');
+        }
+        return handle.write(buffer, offset, length, position);
+      },
+      read: async (handle, buffer, offset, length, position) => {
+        if (writeFailed && readBlocked) throw new Error('injected read failure');
+        return handle.read(buffer, offset, length, position);
+      },
+      truncate: async (handle, length) => {
+        if (truncateBlocked) throw new Error('injected truncate failure');
+        await handle.truncate(length);
+      },
+    };
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac78',
+        io,
+      });
+
+      await expect(archive.appendActivity(createSkillActivities()[0]!)).resolves.toEqual({ status: 'uncertain' });
+      readBlocked = false;
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'uncertain' });
+      expect((await readFile(archive.filePath)).length).toBeGreaterThan(0);
+      expect(archive.state).toBe('archive_io_uncertain');
+
+      truncateBlocked = false;
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'not_committed' });
+      expect(await readFile(archive.filePath)).toHaveLength(0);
+      expect(archive.state).toBe('ready');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('close 报错也进入三态仲裁，并在 close 恢复后用同一 ID 判定 committed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-close-error-'));
+    let closeBlocked = true;
+    let closeCalls = 0;
+    const io: Partial<SessionArchiveFileIo> = {
+      close: async (handle) => {
+        closeCalls++;
+        await handle.close();
+        if (closeBlocked) throw new Error('injected close failure after close');
+      },
+    };
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac77',
+        io,
+      });
+      const envelope = createSkillTurnEnvelope();
+
+      await expect(archive.appendSkillTurnEnvelope(envelope)).resolves.toEqual({ status: 'uncertain' });
+      expect(archive.state).toBe('archive_io_uncertain');
+      expect(closeCalls).toBeGreaterThanOrEqual(2);
+
+      closeBlocked = false;
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'committed' });
+      expect(archive.state).toBe('ready');
+      expect((await readFile(archive.filePath, 'utf8')).trimEnd().split('\n')).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('close 在真正关闭前报错时重试关闭并按稳定 ID 仲裁 committed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-pre-close-error-'));
+    let closeCalls = 0;
+    const io: Partial<SessionArchiveFileIo> = {
+      close: async (handle) => {
+        closeCalls++;
+        if (closeCalls === 1) throw new Error('injected close failure before close');
+        await handle.close();
+      },
+    };
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac79',
+        io,
+      });
+
+      await expect(archive.appendSkillTurnEnvelope(createSkillTurnEnvelope())).resolves.toEqual({
+        status: 'committed',
+      });
+      expect(closeCalls).toBeGreaterThanOrEqual(3);
+      expect(archive.state).toBe('ready');
+      expect((await readFile(archive.filePath, 'utf8')).trimEnd().split('\n')).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('相同 transactionId 的不同 payload 被判定为 conflict 并持续冻结', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-id-conflict-'));
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac7a',
+      });
+      const envelope = createSkillTurnEnvelope();
+
+      await expect(archive.appendSkillTurnEnvelope(envelope)).resolves.toEqual({ status: 'committed' });
+      await expect(
+        archive.appendSkillTurnEnvelope({
+          ...envelope,
+          summary: { ...envelope.summary, content: 'Conflicting result.', uiText: 'Conflicting result.' },
+        }),
+      ).resolves.toEqual({ status: 'uncertain' });
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'uncertain' });
+      expect(archive.state).toBe('archive_io_uncertain');
+      expect((await readFile(archive.filePath, 'utf8')).trimEnd().split('\n')).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
+
+function createSkillActivities(): SkillSessionArchiveActivity[] {
+  const base = {
+    name: 'test',
+    sourceId: 'bundled:test',
+    packageHash: 'a'.repeat(64),
+  } as const;
+  return [
+    { type: 'skill.activated', recordId: 'activity-1', ...base, createdAt: 1 },
+    {
+      type: 'skill.updated',
+      recordId: 'activity-2',
+      ...base,
+      previousPackageHash: 'b'.repeat(64),
+      createdAt: 2,
+    },
+    { type: 'skill.deactivated', recordId: 'activity-3', ...base, reason: 'user', createdAt: 3 },
+    { type: 'skill.invalidated', recordId: 'activity-4', ...base, reason: 'definition missing', createdAt: 4 },
+    {
+      type: 'skill.run.started',
+      recordId: 'activity-5',
+      ...base,
+      skillRunId: 'skill-run-1',
+      childArchiveRef: 'archive/skill-run-1.jsonl',
+      createdAt: 5,
+    },
+    {
+      type: 'skill.run.completed',
+      recordId: 'activity-6',
+      ...base,
+      skillRunId: 'skill-run-1',
+      childArchiveRef: 'archive/skill-run-1.jsonl',
+      summary: 'Tests passed.',
+      fallback: false,
+      createdAt: 6,
+    },
+    {
+      type: 'skill.run.failed',
+      recordId: 'activity-7',
+      ...base,
+      skillRunId: 'skill-run-2',
+      childArchiveRef: 'archive/skill-run-2.jsonl',
+      reason: 'provider_error',
+      createdAt: 7,
+    },
+    {
+      type: 'skill.run.stopped',
+      recordId: 'activity-8',
+      ...base,
+      skillRunId: 'skill-run-3',
+      childArchiveRef: 'archive/skill-run-3.jsonl',
+      reason: 'user',
+      createdAt: 8,
+    },
+  ];
+}
+
+function createSkillTurnEnvelope(): SkillTurnEnvelopeInput {
+  return {
+    schemaVersion: 1,
+    transactionId: 'skill-tx-1',
+    invocation: {
+      role: 'user',
+      content: '<skill-invocation name="test">--fast</skill-invocation>',
+      provenance: 'skill-invocation',
+      uiText: '/skill test --fast',
+    },
+    summary: {
+      role: 'assistant',
+      content: 'Tests passed.',
+      provenance: 'skill-result',
+      uiText: 'Tests passed.',
+    },
+    result: createSkillActivities()[5]! as SkillTurnEnvelopeInput['result'],
+  };
+}

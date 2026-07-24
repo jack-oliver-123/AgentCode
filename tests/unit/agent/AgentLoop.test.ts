@@ -1,10 +1,31 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { createControlToolPort } from '../../../src/agent/ControlToolPort.internal.js';
 import { runAgentLoop } from '../../../src/agent/AgentLoop.js';
-import type { AgentLoopConfig, AgentLoopDeps, AgentLoopEvent, AgentLoopInput } from '../../../src/agent/types.js';
+import type {
+  AgentControlDispatchContext,
+  AgentLoopConfig,
+  AgentLoopDeps,
+  AgentLoopEvent,
+  AgentLoopInput,
+} from '../../../src/agent/types.js';
 import { DEFAULT_AGENT_LOOP_CONFIG } from '../../../src/agent/types.js';
+import {
+  captureRunSkillSnapshot,
+  resolveRunSkillEnvironment,
+  type RunActiveSkillSnapshot,
+} from '../../../src/app/skills/RunSkillSnapshot.js';
+import type { SkillCatalogSnapshot, SkillDefinition } from '../../../src/app/skills/types.js';
 import type { ProviderEvent } from '../../../src/providers/types.js';
-import type { ToolDefinition, ToolExecutionContext, ToolRegistry, ToolRisk } from '../../../src/tools/types.js';
+import { ArchiveIoUncertainError } from '../../../src/session/SessionArchive.js';
+import { createStaticRegistry } from '../../../src/tools/registry.js';
+import type {
+  ToolDefinition,
+  ToolExecutionContext,
+  ToolExecutionResult,
+  ToolRegistry,
+  ToolRisk,
+} from '../../../src/tools/types.js';
 import { FakeProvider, collectEvents } from '../../helpers/FakeProvider.js';
 
 // ─── Helpers ───────────────────────────────────────────────────────────
@@ -80,6 +101,135 @@ function complete(finishReason?: string): ProviderEvent {
 
 function delta(text: string): ProviderEvent {
   return { type: 'content.delta', delta: text };
+}
+
+const SKILL_HASH_A = 'a'.repeat(64);
+const SKILL_HASH_B = 'b'.repeat(64);
+
+function makeSkill(
+  name: string,
+  execution: SkillDefinition['execution'],
+  visibleTools: readonly string[] = ['read_file'],
+): SkillDefinition {
+  return {
+    name,
+    description: `${name} description`,
+    body: `${name} pinned body`,
+    metadata: {},
+    allowedTools: [],
+    allowedToolsAuthoritative: false,
+    execution,
+    visibleTools,
+    history: 'none',
+    placeholders: [],
+    source: {
+      scope: 'project-agentcode',
+      sourceId: `project-agentcode:${name}:${name}`,
+      relativePackagePath: name,
+      label: 'project .agentcode',
+    },
+    definitionHash: SKILL_HASH_A,
+    packageHash: name === 'second' ? SKILL_HASH_B : SKILL_HASH_A,
+    resources: [],
+  };
+}
+
+function fixedToolCall(id: string, name: string, argumentsText = '{}'): ProviderEvent {
+  return { type: 'tool.call', call: { id, name, argumentsText } };
+}
+
+function makeSkillHarness(
+  provider: FakeProvider,
+  definitions: readonly SkillDefinition[],
+  options: {
+    registry?: ToolRegistry;
+    signalController?: AbortController;
+    streamActivationEvent?: boolean;
+    readSkillResourceResult?: ToolExecutionResult;
+  } = {},
+) {
+  const activeShared: RunActiveSkillSnapshot[] = [];
+  const activationOrder: string[] = [];
+  const registry =
+    options.registry ??
+    createStaticRegistry([makeTool('read_file', 'read'), makeTool('write_file', 'write')]);
+  const catalog: SkillCatalogSnapshot = {
+    generation: 9,
+    effectiveByName: new Map(definitions.map((definition) => [definition.name, definition])),
+    shadowed: [],
+    quarantined: [],
+    diagnostics: [],
+    catalogPromptItems: definitions.map((definition) => ({
+      name: definition.name,
+      description: definition.description,
+      sourceLabel: definition.source.label,
+      packageHash: definition.packageHash,
+    })),
+    watchState: 'ready',
+  };
+  const snapshot = captureRunSkillSnapshot({
+    runId: 'skill-run',
+    catalog,
+    activeShared,
+    mode: 'default',
+    ordinaryToolRegistry: registry,
+  });
+  const controlToolPort = createControlToolPort<AgentControlDispatchContext, AgentLoopEvent>({
+    activateSkill: async function* (call) {
+      activationOrder.push(call.input.name);
+      if (options.streamActivationEvent === true) {
+        yield { type: 'thinking.delta', delta: `activating:${call.input.name}` };
+      }
+      const definition = snapshot.packagesByName.get(call.input.name);
+      if (definition === undefined) {
+        return {
+          ok: false,
+          toolName: call.name,
+          error: { code: 'unknown_tool', message: 'Unknown Skill.', retryable: false },
+          meta: { durationMs: 0, timedOut: false },
+        };
+      }
+      if (definition.execution === 'shared') {
+        activeShared.push({
+          name: definition.name,
+          sourceId: definition.source.sourceId,
+          packageHash: definition.packageHash,
+        });
+      }
+      if (call.input.name === 'first-stop') {
+        options.signalController?.abort();
+      }
+      return {
+        ok: true,
+        toolName: call.name,
+        data: { name: call.input.name, execution: definition.execution },
+        meta: { durationMs: 0, timedOut: false },
+      };
+    },
+    readSkillResource: async function* (call) {
+      if (options.readSkillResourceResult !== undefined) {
+        return options.readSkillResourceResult;
+      }
+      return {
+        ok: true,
+        toolName: call.name,
+        data: call.input,
+        meta: { durationMs: 0, timedOut: false },
+      };
+    },
+  });
+  const deps = makeDeps(provider, registry);
+  deps.resolveEnvironment = ({ iteration }) =>
+    resolveRunSkillEnvironment({
+      snapshot,
+      iteration,
+      activeShared,
+      controlToolPort,
+      model: 'test-model',
+      modelContextTokens: 128_000,
+      systemPromptInput: {},
+    });
+  return { deps, activeShared, activationOrder, snapshot };
 }
 
 // ─── 正常完成 ─────────────────────────────────────────────────────────
@@ -611,5 +761,275 @@ describe('runAgentLoop - Steer 安全边界', () => {
       content: '<steer-guidance>\n1. 结合工具结果\n</steer-guidance>',
     });
     expect(provider.requests[1]?.messages.at(-1)).toHaveProperty('provenance', 'steer');
+  });
+
+  it('archive execution gate 在 Provider 后转为 uncertain 时不启动普通工具或下一次 Provider', async () => {
+    const execute = vi.fn(async () => ({
+      ok: true as const,
+      toolName: 'write_file',
+      data: 'must not run',
+      meta: { durationMs: 1, timedOut: false },
+    }));
+    const tool = makeTool('write_file', 'write');
+    tool.execute = execute;
+    const provider = new FakeProvider([
+      [
+        { type: 'tool.call', call: { id: 'blocked-write', name: 'write_file', argumentsText: '{}' } },
+        { type: 'response.complete', finishReason: 'tool_calls' },
+      ],
+      [delta('must not request'), complete('stop')],
+    ]);
+    let gateCalls = 0;
+    const deps = makeDeps(provider, makeRegistry([tool]));
+    deps.assertCanExecute = () => {
+      gateCalls++;
+      if (gateCalls >= 2) throw new ArchiveIoUncertainError();
+    };
+
+    const events = await collectEvents(runAgentLoop(makeInput(), deps));
+
+    expect(provider.requests).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(events.find((event) => event.type === 'loop.failed')).toMatchObject({
+      error: { code: 'archive_io_uncertain', retryable: false },
+    });
+  });
+});
+
+describe('runAgentLoop - dynamic Skill environment and activation barrier', () => {
+  it('applies a shared activation only on the next iteration from the pinned snapshot', async () => {
+    const provider = new FakeProvider([
+      [fixedToolCall('activate-1', 'activate_skill', '{"name":"commit"}'), complete('tool_calls')],
+      [delta('done'), complete('stop')],
+    ]);
+    const harness = makeSkillHarness(provider, [makeSkill('commit', 'shared')]);
+
+    await collectEvents(runAgentLoop(makeInput(), harness.deps));
+
+    expect(provider.requests).toHaveLength(2);
+    expect(provider.requests[0]?.system).not.toContain('commit pinned body');
+    expect(provider.requests[0]?.tools?.map(({ name }) => name)).toEqual([
+      'read_file',
+      'write_file',
+      'activate_skill',
+    ]);
+    expect(provider.requests[1]?.system).toContain('commit pinned body');
+    expect(provider.requests[1]?.system).toContain(SKILL_HASH_A);
+    expect(provider.requests[1]?.tools?.map(({ name }) => name)).toEqual([
+      'read_file',
+      'activate_skill',
+      'read_skill_resource',
+    ]);
+  });
+
+  it('executes multiple shared activations serially in model order', async () => {
+    const provider = new FakeProvider([
+      [
+        fixedToolCall('activate-first', 'activate_skill', '{"name":"first"}'),
+        fixedToolCall('activate-second', 'activate_skill', '{"name":"second"}'),
+        complete('tool_calls'),
+      ],
+      [delta('done'), complete('stop')],
+    ]);
+    const harness = makeSkillHarness(provider, [
+      makeSkill('first', 'shared'),
+      makeSkill('second', 'shared', ['write_file']),
+    ]);
+
+    const events = await collectEvents(runAgentLoop(makeInput(), harness.deps));
+
+    expect(harness.activationOrder).toEqual(['first', 'second']);
+    expect(events.filter(({ type }) => type === 'tool_call.result')).toHaveLength(2);
+    expect(provider.requests[1]?.system).toContain('first pinned body');
+    expect(provider.requests[1]?.system).toContain('second pinned body');
+    expect(provider.requests[1]?.tools?.map(({ name }) => name)).toEqual([
+      'read_file',
+      'write_file',
+      'activate_skill',
+      'read_skill_resource',
+    ]);
+  });
+
+  it.each([
+    ['shared plus isolated', [makeSkill('shared-one', 'shared'), makeSkill('isolated-one', 'isolated')]],
+    ['multiple isolated', [makeSkill('isolated-one', 'isolated'), makeSkill('isolated-two', 'isolated')]],
+  ])('rejects %s atomically before calling any activation handler', async (_label, definitions) => {
+    const provider = new FakeProvider([
+      [
+        fixedToolCall('activate-a', 'activate_skill', `{"name":"${definitions[0]!.name}"}`),
+        fixedToolCall('activate-b', 'activate_skill', `{"name":"${definitions[1]!.name}"}`),
+        complete('tool_calls'),
+      ],
+      [delta('done'), complete('stop')],
+    ]);
+    const harness = makeSkillHarness(provider, definitions);
+
+    const events = await collectEvents(runAgentLoop(makeInput(), harness.deps));
+    const results = events.filter((event) => event.type === 'tool_call.result');
+
+    expect(harness.activationOrder).toEqual([]);
+    expect(results).toHaveLength(2);
+    expect(results.every((event) => !event.result.ok && event.result.error.code === 'ambiguous_activation_batch')).toBe(
+      true,
+    );
+    expect(harness.activeShared).toEqual([]);
+  });
+
+  it('executes activation but rejects same-response ordinary calls with retryable paired results', async () => {
+    const executeWrite = vi.fn(async () => ({
+      ok: true as const,
+      toolName: 'write_file',
+      data: null,
+      meta: { durationMs: 0, timedOut: false },
+    }));
+    const writeTool = makeTool('write_file', 'write');
+    writeTool.execute = executeWrite;
+    const registry = createStaticRegistry([makeTool('read_file', 'read'), writeTool]);
+    const provider = new FakeProvider([
+      [
+        fixedToolCall('activate-commit', 'activate_skill', '{"name":"commit"}'),
+        fixedToolCall('ordinary-write', 'write_file', '{}'),
+        complete('tool_calls'),
+      ],
+      [delta('done'), complete('stop')],
+    ]);
+    const harness = makeSkillHarness(provider, [makeSkill('commit', 'shared')], { registry });
+
+    const events = await collectEvents(runAgentLoop(makeInput(), harness.deps));
+    const resultEvents = events.filter((event) => event.type === 'tool_call.result');
+    const ordinaryResult = resultEvents.find(({ call }) => call.id === 'ordinary-write');
+
+    expect(executeWrite).not.toHaveBeenCalled();
+    expect(ordinaryResult?.result).toMatchObject({
+      ok: false,
+      error: { code: 'activation_barrier', retryable: true },
+    });
+    expect(resultEvents).toHaveLength(2);
+  });
+
+  it('forwards control handler events while preserving the final tool-result pair', async () => {
+    const provider = new FakeProvider([
+      [fixedToolCall('activate-stream', 'activate_skill', '{"name":"commit"}'), complete('tool_calls')],
+      [delta('done'), complete('stop')],
+    ]);
+    const harness = makeSkillHarness(provider, [makeSkill('commit', 'shared')], {
+      streamActivationEvent: true,
+    });
+
+    const events = await collectEvents(runAgentLoop(makeInput(), harness.deps));
+
+    expect(events).toContainEqual({ type: 'thinking.delta', delta: 'activating:commit' });
+    expect(events.filter((event) => event.type === 'tool_call.result')).toHaveLength(1);
+  });
+
+  it('preserves typed control errors in the next Provider tool-result message', async () => {
+    const provider = new FakeProvider([
+      [fixedToolCall('activate-commit', 'activate_skill', '{"name":"commit"}'), complete('tool_calls')],
+      [
+        fixedToolCall(
+          'read-stale-resource',
+          'read_skill_resource',
+          '{"name":"commit","path":"references/guide.md","mode":"content"}',
+        ),
+        complete('tool_calls'),
+      ],
+      [delta('done'), complete('stop')],
+    ]);
+    const harness = makeSkillHarness(provider, [makeSkill('commit', 'shared')], {
+      readSkillResourceResult: {
+        ok: false,
+        toolName: 'read_skill_resource',
+        error: {
+          code: 'stale_skill_resource',
+          message: 'Skill resource changed after this run was pinned.',
+          retryable: false,
+        },
+        meta: { durationMs: 0, timedOut: false },
+      },
+    });
+
+    await collectEvents(runAgentLoop(makeInput(), harness.deps));
+
+    const toolMessage = provider.requests[2]?.messages.find(
+      (message) => message.role === 'tool' && message.toolCallId === 'read-stale-resource',
+    );
+    expect(toolMessage).toMatchObject({
+      role: 'tool',
+      toolName: 'read_skill_resource',
+      isError: true,
+    });
+    expect(toolMessage?.content).toBe(
+      JSON.stringify({
+        ok: false,
+        error: {
+          code: 'stale_skill_resource',
+          message: 'Skill resource changed after this run was pinned.',
+          retryable: false,
+        },
+      }),
+    );
+  });
+
+  it('pairs every sibling after Stop and does not start the remaining handler', async () => {
+    const controller = new AbortController();
+    const provider = new FakeProvider([
+      [
+        fixedToolCall('activate-stop', 'activate_skill', '{"name":"first-stop"}'),
+        fixedToolCall('activate-later', 'activate_skill', '{"name":"later"}'),
+        complete('tool_calls'),
+      ],
+    ]);
+    const harness = makeSkillHarness(
+      provider,
+      [makeSkill('first-stop', 'shared'), makeSkill('later', 'shared')],
+      { signalController: controller },
+    );
+
+    const events = await collectEvents(
+      runAgentLoop(makeInput({ signal: controller.signal }), harness.deps),
+    );
+    const results = events.filter((event) => event.type === 'tool_call.result');
+
+    expect(harness.activationOrder).toEqual(['first-stop']);
+    expect(results).toHaveLength(2);
+    expect(results.find(({ call }) => call.id === 'activate-later')?.result).toMatchObject({
+      ok: false,
+      error: { code: 'cancelled_by_stop' },
+    });
+    const completed = events.find((event) => event.type === 'loop.completed');
+    expect(completed).toMatchObject({ reason: 'cancelled' });
+    if (completed?.type === 'loop.completed') {
+      expect(completed.turnMessages.filter((message) => message.role === 'tool')).toHaveLength(2);
+    }
+  });
+
+  it('pairs Provider-emitted calls when Stop arrives before tool execution starts', async () => {
+    const controller = new AbortController();
+    const provider = new FakeProvider(() => {
+      controller.abort();
+      return [
+        fixedToolCall('stopped-read', 'read_file'),
+        fixedToolCall('stopped-write', 'write_file'),
+        complete('tool_calls'),
+      ];
+    });
+    const harness = makeSkillHarness(provider, [makeSkill('commit', 'shared')]);
+
+    const events = await collectEvents(
+      runAgentLoop(makeInput({ signal: controller.signal }), harness.deps),
+    );
+    const results = events.filter((event) => event.type === 'tool_call.result');
+
+    expect(results).toHaveLength(2);
+    expect(
+      results.every(
+        (event) => !event.result.ok && event.result.error.code === 'cancelled_by_stop',
+      ),
+    ).toBe(true);
+    const completed = events.find((event) => event.type === 'loop.completed');
+    expect(completed).toMatchObject({ reason: 'cancelled' });
+    if (completed?.type === 'loop.completed') {
+      expect(completed.turnMessages.filter((message) => message.role === 'tool')).toHaveLength(2);
+    }
   });
 });

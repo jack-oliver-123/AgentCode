@@ -9,7 +9,6 @@ import {
   countSummaryTurns,
   createEmergencyMessages,
   createFileRecoveryMessage,
-  createSkillRecoveryMessage,
   createSummaryMessages,
   dropOldestTurns,
   finalizeSummary,
@@ -19,7 +18,6 @@ import {
   type CompactionRequest,
   type CompactionResult,
   type CompleteTurn,
-  type SkillDefinitionSnapshot,
   type SkillContextSource,
 } from './compaction.js';
 
@@ -28,7 +26,6 @@ const DEFAULT_EMERGENCY_MARGIN = 2_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_RECENT_FILES_PER_SOURCE = 50;
 const MAX_FILE_RECOVERY_PATHS = 5;
-const SKILL_RECOVERY_CHAR_BUDGET = 25_000 * 4;
 
 const FILE_ACCESS_SOURCES = ['read_file', 'search_code', 'glob_files'] as const;
 type FileAccessSource = (typeof FILE_ACCESS_SOURCES)[number];
@@ -43,12 +40,6 @@ interface PendingFileAccessCall {
   source: FileAccessSource;
   argumentsText: string;
 }
-
-const EMPTY_SKILL_CONTEXT_SOURCE: SkillContextSource = {
-  async getUsedSkillDefinitions() {
-    return [];
-  },
-};
 
 const SUMMARY_SYSTEM_PROMPT = [
   '你是精确的会话历史摘要器。禁止调用任何工具，也不得捏造历史中未出现的事实。',
@@ -118,7 +109,7 @@ export interface ContextManagerOptions {
   forceMargin?: number;
   /** 紧急压缩距上下文窗口的 token 余量，默认 2000 */
   emergencyMargin?: number;
-  /** 已使用 Skill 定义的可注入来源；T3 接入恢复消息 */
+  /** @deprecated Skill bodies are rebuilt in system context and are never recovered into history. */
   skillContextSource?: SkillContextSource;
   /**
    * 可注入的文件写入函数，用于测试。
@@ -133,10 +124,13 @@ export class ContextManager {
   private readonly options: ContextManagerOptions;
   private readonly forceMargin: number;
   private readonly emergencyMargin: number;
-  private readonly skillContextSource: SkillContextSource;
 
   /** F1：上次已知的累计 prompt token 数 */
   private _lastKnownTotalPromptTokens = 0;
+  /** System tokens included in the latest Provider usage report. */
+  private _reportedSystemContextTokens = 0;
+  /** System tokens for the next request environment. */
+  private _currentSystemContextTokens = 0;
   /** F1：自上次 token 汇报后追加的字符数 */
   private _pendingChars = 0;
 
@@ -158,7 +152,6 @@ export class ContextManager {
     this.options = options;
     this.forceMargin = options.forceMargin ?? DEFAULT_FORCE_MARGIN;
     this.emergencyMargin = options.emergencyMargin ?? DEFAULT_EMERGENCY_MARGIN;
-    this.skillContextSource = options.skillContextSource ?? EMPTY_SKILL_CONTEXT_SOURCE;
 
     if (!Number.isInteger(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > MAX_TIMEOUT_MS) {
       throw new RangeError(`timeoutMs 必须是 1 到 ${MAX_TIMEOUT_MS} 之间的整数`);
@@ -179,7 +172,16 @@ export class ContextManager {
    */
   onTokenUsage(totalPromptTokens: number): void {
     this._lastKnownTotalPromptTokens = totalPromptTokens;
+    this._reportedSystemContextTokens = this._currentSystemContextTokens;
     this._pendingChars = 0;
+  }
+
+  /** Replace the dynamic system cost without double-counting the last reported system. */
+  setSystemContextEstimate(estimatedTokens: number): void {
+    if (!Number.isSafeInteger(estimatedTokens) || estimatedTokens < 0) {
+      throw new RangeError('estimated system tokens must be a non-negative safe integer');
+    }
+    this._currentSystemContextTokens = estimatedTokens;
   }
 
   /** 向 providerContext 追加消息后调用，并观察尚未卸载的结构化工具结果。 */
@@ -192,7 +194,15 @@ export class ContextManager {
    * 当前 token 估算值：已知基准 + 待处理字符数 / 4（向上取整）。
    */
   get estimated(): number {
-    return this._lastKnownTotalPromptTokens + Math.ceil(this._pendingChars / 4);
+    const reportedMessages = Math.max(
+      0,
+      this._lastKnownTotalPromptTokens - this._reportedSystemContextTokens,
+    );
+    return (
+      reportedMessages +
+      this._currentSystemContextTokens +
+      Math.ceil(this._pendingChars / 4)
+    );
   }
 
   /**
@@ -213,7 +223,12 @@ export class ContextManager {
   // F2：工具结果卸载（T3 实现）
   // ─────────────────────────────────────────────
 
-  async offloadToolResults(messages: ChatMessage[], signal?: AbortSignal): Promise<void> {
+  async offloadToolResults(
+    messages: ChatMessage[],
+    signal?: AbortSignal,
+    assertCanExecute?: () => void,
+  ): Promise<void> {
+    assertCanExecute?.();
     signal?.throwIfAborted();
     const { offloadThresholdBytes, turnOffloadThresholdBytes, cacheDir } = this.options;
     let didOffload = false;
@@ -234,6 +249,7 @@ export class ContextManager {
     }
 
     for (const [start, end] of turnRanges) {
+      assertCanExecute?.();
       signal?.throwIfAborted();
       // 步骤 1：单条卸载（> offloadThresholdBytes）
       for (let i = start; i <= end; i++) {
@@ -241,7 +257,9 @@ export class ContextManager {
         if (msg.role === 'tool') {
           const byteLen = Buffer.byteLength(msg.content, 'utf8');
           if (byteLen > offloadThresholdBytes) {
-            didOffload = (await this._offloadSingle(msg as ProviderToolResultMessage, cacheDir)) || didOffload;
+            didOffload =
+              (await this._offloadSingle(msg as ProviderToolResultMessage, cacheDir, assertCanExecute)) ||
+              didOffload;
           }
         }
       }
@@ -263,7 +281,7 @@ export class ContextManager {
           if (totalBytes <= turnOffloadThresholdBytes) break;
           // 只卸载尚未被卸载的（已卸载的 content 以固定前缀开头）
           if (!msg.content.startsWith('[内容已卸载至文件:')) {
-            const changed = await this._offloadSingle(msg, cacheDir);
+            const changed = await this._offloadSingle(msg, cacheDir, assertCanExecute);
             if (changed) {
               const afterBytes = Buffer.byteLength(msg.content, 'utf8');
               totalBytes -= bytes - afterBytes;
@@ -283,7 +301,11 @@ export class ContextManager {
    * 将单条 ProviderToolResultMessage 的 content 写入文件并替换为预览格式。
    * 写入失败时 console.warn 跳过，不抛异常。
    */
-  private async _offloadSingle(msg: ProviderToolResultMessage, cacheDir: string): Promise<boolean> {
+  private async _offloadSingle(
+    msg: ProviderToolResultMessage,
+    cacheDir: string,
+    assertCanExecute?: () => void,
+  ): Promise<boolean> {
     const slug = msg.toolCallId.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 64);
     const fileName = `${slug}.txt`;
     const absolutePath = join(cacheDir, fileName);
@@ -295,13 +317,16 @@ export class ContextManager {
     try {
       // 懒创建缓存目录：只在首次实际写入时执行，避免每轮都发起 mkdir syscall。
       if (!this._cacheDirCreated) {
+        assertCanExecute?.();
         await mkdir(cacheDir, { recursive: true });
         this._cacheDirCreated = true;
       }
+      assertCanExecute?.();
       await writeFile(absolutePath, originalContent, 'utf8');
       msg.content = `[内容已卸载至文件: ${absolutePath}，共 ${n} 字符]\n--- 内容预览（前 200 字符）---\n${preview}\n---\n如需完整内容，请用 read_file 重新读取原始路径。`;
       return true;
     } catch (err) {
+      if (isArchiveIoUncertainError(err)) throw err;
       console.warn(`[ContextManager] 卸载文件失败: ${absolutePath}`, err);
       // content 保持原值，不中断
       return false;
@@ -312,7 +337,13 @@ export class ContextManager {
   // F3-F6/F9：统一 compact、摘要降级与熔断
   // ─────────────────────────────────────────────
 
-  async compact(messages: ChatMessage[], request: CompactionRequest, signal?: AbortSignal): Promise<CompactionResult> {
+  async compact(
+    messages: ChatMessage[],
+    request: CompactionRequest,
+    signal?: AbortSignal,
+    assertCanExecute?: () => void,
+  ): Promise<CompactionResult> {
+    assertCanExecute?.();
     signal?.throwIfAborted();
     const selectedLevel = selectCompactionLevel({
       estimated: this.estimated,
@@ -345,15 +376,6 @@ export class ContextManager {
     const summaryTurns = turns.slice(0, summaryTurnCount);
     const retainedTurns = turns.slice(summaryTurnCount);
     const recentFilePaths = this.selectRecentFilePaths();
-    let skillRecoveryContents: string[];
-    try {
-      skillRecoveryContents = await this.getSkillRecoveryContents();
-    } catch {
-      if (level !== 'emergency') {
-        return { outcome: 'failed', level, attempts: 0 };
-      }
-      skillRecoveryContents = [];
-    }
     signal?.throwIfAborted();
 
     const summaryResult = await this.callSummaryWithFallback(
@@ -362,6 +384,7 @@ export class ContextManager {
       this._reusableSummary,
       request.instructions,
       signal,
+      assertCanExecute,
     );
     signal?.throwIfAborted();
 
@@ -369,12 +392,8 @@ export class ContextManager {
       if (level === 'emergency') {
         const compactedPrefix = createEmergencyMessages(request.originalUserMessages);
         const fileRecoveryMessage = createFileRecoveryMessage(recentFilePaths);
-        const skillRecoveryMessage = createSkillRecoveryMessage(skillRecoveryContents);
         if (fileRecoveryMessage !== undefined) {
           compactedPrefix.push(fileRecoveryMessage);
-        }
-        if (skillRecoveryMessage !== undefined) {
-          compactedPrefix.push(skillRecoveryMessage);
         }
         const retainedMessages = turns.slice(-5).flatMap((turn) => turn.messages);
         const replacement = [...compactedPrefix, ...retainedMessages];
@@ -396,12 +415,8 @@ export class ContextManager {
 
     const compactedPrefix = createSummaryMessages(summaryResult.summary);
     const fileRecoveryMessage = createFileRecoveryMessage(recentFilePaths);
-    const skillRecoveryMessage = createSkillRecoveryMessage(skillRecoveryContents);
     if (fileRecoveryMessage !== undefined) {
       compactedPrefix.push(fileRecoveryMessage);
-    }
-    if (skillRecoveryMessage !== undefined) {
-      compactedPrefix.push(skillRecoveryMessage);
     }
     const retainedMessages = retainedTurns.flatMap((turn) => turn.messages);
     const replacement = [...compactedPrefix, ...retainedMessages];
@@ -421,6 +436,7 @@ export class ContextManager {
     reusableSummary: string | undefined,
     instructions: string | undefined,
     signal: AbortSignal | undefined,
+    assertCanExecute: (() => void) | undefined,
   ): Promise<SummaryFallbackResult> {
     let currentTurns = [...turns];
     let attempts = 0;
@@ -446,6 +462,7 @@ export class ContextManager {
         originalUserMessages,
         instructions,
         signal,
+        assertCanExecute,
       );
       if (attempt.kind === 'success') {
         return {
@@ -468,6 +485,7 @@ export class ContextManager {
     originalUserMessages: readonly string[],
     instructions: string | undefined,
     signal: AbortSignal | undefined,
+    assertCanExecute: (() => void) | undefined,
   ): Promise<SummaryAttemptResult> {
     const timeoutSignal = AbortSignal.timeout(this.options.timeoutMs);
     const request = {
@@ -491,6 +509,7 @@ export class ContextManager {
 
     let fullText = '';
     let completed = false;
+    assertCanExecute?.();
     try {
       for await (const event of this.provider.stream(request)) {
         if (event.type === 'content.delta') {
@@ -504,6 +523,7 @@ export class ContextManager {
       }
     } catch (error) {
       if (error instanceof AgentCodeError) {
+        if (error.publicError.code === 'archive_io_uncertain') throw error;
         return this.classifySummaryError(error.publicError);
       }
       return error instanceof Error ? this.classifySummaryError(error.message) : { kind: 'failure' };
@@ -726,74 +746,13 @@ export class ContextManager {
     return selected;
   }
 
-  private async getSkillRecoveryContents(): Promise<string[]> {
-    const snapshots = await this.skillContextSource.getUsedSkillDefinitions();
-    if (!Array.isArray(snapshots) || !snapshots.every(this.isSkillDefinitionSnapshot)) {
-      throw new TypeError('Skill context source 返回了无效快照');
-    }
-
-    const selected: string[] = [];
-    let remainingChars = SKILL_RECOVERY_CHAR_BUDGET;
-    const sorted = [...snapshots].sort((left, right) => right.lastUsedOrder - left.lastUsedOrder);
-    for (const snapshot of sorted) {
-      if (snapshot.renderedContent.length === 0) {
-        continue;
-      }
-      const separatorChars = selected.length === 0 ? 0 : 2;
-      if (remainingChars <= separatorChars) {
-        break;
-      }
-      const contentCapacity = remainingChars - separatorChars;
-      if (snapshot.renderedContent.length <= contentCapacity) {
-        selected.push(snapshot.renderedContent);
-        remainingChars -= separatorChars + snapshot.renderedContent.length;
-        continue;
-      }
-      const truncated = this.truncateAtUnicodeBoundary(snapshot.renderedContent, contentCapacity);
-      if (truncated.length > 0) {
-        selected.push(truncated);
-      }
-      break;
-    }
-    return selected;
-  }
-
-  private truncateAtUnicodeBoundary(content: string, maxChars: number): string {
-    let end = Math.min(content.length, maxChars);
-    if (
-      end > 0 &&
-      end < content.length &&
-      this.isHighSurrogate(content.charCodeAt(end - 1)) &&
-      this.isLowSurrogate(content.charCodeAt(end))
-    ) {
-      end--;
-    }
-    return content.slice(0, end);
-  }
-
-  private isHighSurrogate(codeUnit: number): boolean {
-    return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
-  }
-
-  private isLowSurrogate(codeUnit: number): boolean {
-    return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
-  }
-
-  private isSkillDefinitionSnapshot(value: unknown): value is SkillDefinitionSnapshot {
-    if (typeof value !== 'object' || value === null) {
-      return false;
-    }
-    const snapshot = value as Partial<SkillDefinitionSnapshot>;
-    return (
-      typeof snapshot.id === 'string' &&
-      typeof snapshot.renderedContent === 'string' &&
-      typeof snapshot.lastUsedOrder === 'number' &&
-      Number.isFinite(snapshot.lastUsedOrder)
-    );
-  }
-
   private resetEstimate(messages: readonly ChatMessage[]): void {
     this._lastKnownTotalPromptTokens = 0;
+    this._reportedSystemContextTokens = 0;
     this._pendingChars = messages.reduce((sum, message) => sum + message.content.length, 0);
   }
+}
+
+function isArchiveIoUncertainError(error: unknown): boolean {
+  return error instanceof AgentCodeError && error.publicError.code === 'archive_io_uncertain';
 }

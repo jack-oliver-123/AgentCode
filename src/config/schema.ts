@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import type { McpServersConfig } from './mcpSchema.js';
+import { type McpServersConfig, parseMcpServersConfig } from './mcpSchema.js';
 
 export type ProviderProtocol = 'anthropic' | 'openai';
 
@@ -147,6 +147,7 @@ export function normalizeConfig(rawConfig: RawConfig): AgentConfig {
   const thinking: AgentConfig['thinking'] = {
     enabled: rawConfig.thinking?.enabled ?? false,
   };
+  const mcpServers = parseMcpServersConfig(rawConfig.mcp_servers);
 
   if (rawConfig.thinking?.budget_tokens !== undefined) {
     thinking.budgetTokens = rawConfig.thinking.budget_tokens;
@@ -167,5 +168,6 @@ export function normalizeConfig(rawConfig: RawConfig): AgentConfig {
     },
     permissionMode: (rawConfig.permission_mode as AgentConfig['permissionMode'] | undefined) ?? 'normal',
     autoNotesEnabled: rawConfig.notes?.enabled ?? true,
+    ...(Object.keys(mcpServers).length === 0 ? {} : { mcpServers }),
   };
 }

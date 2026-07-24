@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { lookupContextWindow } from '../../../src/context/contextWindow.js';
+import { lookupContextWindow, lookupContextWindowStrict } from '../../../src/context/contextWindow.js';
 
 describe('lookupContextWindow', () => {
   it('claude-* 返回 200000', () => {
@@ -25,5 +25,12 @@ describe('lookupContextWindow', () => {
 
   it('未知 model 返回默认值 128000', () => {
     expect(lookupContextWindow('unknown-model-xyz')).toBe(128000);
+  });
+
+  it('strict lookup 使用最长前缀并对未知 model 返回 undefined', () => {
+    expect(lookupContextWindowStrict('gpt-4o-mini')).toBe(128000);
+    expect(lookupContextWindowStrict('gpt-4-turbo-preview')).toBe(128000);
+    expect(lookupContextWindowStrict('gpt-4-0613')).toBe(8000);
+    expect(lookupContextWindowStrict('unknown-model')).toBeUndefined();
   });
 });

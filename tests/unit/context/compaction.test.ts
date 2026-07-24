@@ -405,10 +405,7 @@ describe('compaction primitives', () => {
     expect(files?.content).toMatch(/重新读取|重读/);
 
     expect(createSkillRecoveryMessage([])).toBeUndefined();
-    const skillContents = ['FIRST BODY', 'SECOND BODY'] as const;
-    const skills = createSkillRecoveryMessage(skillContents);
-    expect(skills?.role).toBe('user');
-    expect(skills?.content.indexOf('FIRST BODY')).toBeLessThan(skills?.content.indexOf('SECOND BODY') ?? -1);
+    expect(createSkillRecoveryMessage(['STALE BODY'])).toBeUndefined();
 
     const emergency = createEmergencyMessages([' a ', '<b>']);
     expect(emergency).toHaveLength(2);

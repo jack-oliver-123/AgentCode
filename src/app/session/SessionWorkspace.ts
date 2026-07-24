@@ -67,6 +67,12 @@ export interface CreateSessionOptions {
   selectedPermissionMode?: PermissionMode;
 }
 
+export interface ActiveSessionWorkspaceContext<TController extends SessionWorkspaceController> {
+  readonly session: SessionSnapshot;
+  readonly controller: TController;
+  readonly queue: SessionQueueStore;
+}
+
 export type SessionActivationResult =
   | { kind: 'activated'; session: SessionSnapshot }
   | { kind: 'already_active'; session: SessionSnapshot };
@@ -156,6 +162,23 @@ export class SessionWorkspace<TController extends SessionWorkspaceController = S
     return this.active.queue;
   }
 
+  withActiveSession<T>(
+    expectedSessionId: string,
+    operation: (active: ActiveSessionWorkspaceContext<TController>) => Promise<T> | T,
+  ): Promise<T> {
+    return this.serialize(async () => {
+      const active = this.active;
+      if (active.session.id !== expectedSessionId) {
+        throw new Error(`Active session changed: expected ${expectedSessionId}, got ${active.session.id}.`);
+      }
+      return operation({
+        session: cloneSessionSnapshot(active.session),
+        controller: active.controller,
+        queue: active.queue,
+      });
+    });
+  }
+
   createSession(options: CreateSessionOptions = {}): Promise<SessionActivationResult> {
     return this.serialize(async () => {
       const root = resolve(this.options.storageRoot);
@@ -242,8 +265,11 @@ export class SessionWorkspace<TController extends SessionWorkspaceController = S
     return this.updateActiveSession({ selectedPermissionMode });
   }
 
-  recordTurn(): Promise<void> {
+  recordTurn(expectedSessionId?: string): Promise<void> {
     return this.serialize(async () => {
+      if (expectedSessionId !== undefined && this.active.session.id !== expectedSessionId) {
+        throw new Error(`Active session changed: expected ${expectedSessionId}, got ${this.active.session.id}.`);
+      }
       const next: SessionSnapshot = {
         ...this.active.session,
         turnCount: this.active.session.turnCount + 1,

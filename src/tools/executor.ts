@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 
 import { redactToolResult } from './redaction.js';
+import { AgentCodeError } from '../shared/errors.js';
 import type {
   ProviderToolCall,
   ToolExecutionContext,
@@ -60,6 +61,8 @@ export async function executeToolCall(
     return redactResult(createErrorResult(tool.name, createCancelledError(), startedAt, false), context);
   }
 
+  context.assertCanExecute?.();
+
   const toolController = new AbortController();
   let timedOut = false;
   let parentAborted = false;
@@ -115,6 +118,13 @@ export async function executeToolCall(
 
     if (parentAborted) {
       return redactResult(createErrorResult(tool.name, createCancelledError(), startedAt, false), context);
+    }
+
+    if (
+      error instanceof AgentCodeError &&
+      (error.publicError.code === 'archive_io_uncertain' || error.publicError.code === 'archive_limit')
+    ) {
+      throw error;
     }
 
     return redactResult(createErrorResult(tool.name, createInternalError(error), startedAt, false), context);

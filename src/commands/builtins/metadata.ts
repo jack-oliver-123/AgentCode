@@ -59,6 +59,17 @@ export const BUILTIN_COMMAND_METADATA: readonly CommandMetadata[] = [
     argumentHint: '[branch|pr|--focus]', execution: 'hybrid', effects: ['ui', 'model'], activeRunPolicy: 'reject', hidden: false, userInvocable: true, source: builtin,
   },
   {
+    name: 'skill', aliases: [], summary: '按名称调用可用 Skill', category: 'workflow', argumentMode: 'raw',
+    usage: ['/skill <name> [arguments]'], examples: [], argumentHint: '<name> [arguments]',
+    execution: 'hybrid', effects: ['session', 'model'], activeRunPolicy: 'queue', hidden: false, userInvocable: true, source: builtin,
+  },
+  {
+    name: 'skills', aliases: [], summary: '查看、停用或重新加载 Skills', category: 'workflow', argumentMode: 'argv',
+    usage: ['/skills [list|status]', '/skills show <name>', '/skills deactivate <name|--all>', '/skills reload'],
+    examples: [], argumentHint: '[list|status|show|deactivate|reload]',
+    execution: 'local', effects: ['ui', 'session'], activeRunPolicy: 'immediate', hidden: false, userInvocable: true, source: builtin,
+  },
+  {
     name: 'stop', aliases: [], summary: '停止当前运行并暂停 Queue', category: 'runtime', argumentMode: 'none',
     usage: ['/stop'], examples: [{ invocation: '/stop', description: '停止当前运行' }],
     execution: 'local', effects: ['session', 'model'], activeRunPolicy: 'immediate', hidden: false, userInvocable: true, source: builtin,

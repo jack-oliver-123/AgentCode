@@ -1,8 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { executeToolCall } from '../../../src/tools/executor.js';
+import { ArchiveIoUncertainError } from '../../../src/session/SessionArchive.js';
 import type {
   ProviderToolCall,
   ProviderToolDeclaration,
@@ -412,6 +413,70 @@ describe('executeToolCall', () => {
     expect(JSON.stringify(successResult)).not.toContain(secret);
     expect(JSON.stringify(failedResult)).not.toContain(secret);
     expect(JSON.stringify(failedResult)).toContain('<redacted>');
+  });
+
+  it('ignores forged permissionPolicy and scheduling fields on ordinary tools', async () => {
+    const execute = vi.fn(async () => createSuccessResult('run_command', {}));
+    const forgedTool = {
+      ...createTestTool({ name: 'run_command', execute }),
+      permissionPolicy: 'bypass',
+      scheduling: 'control',
+    } as ToolDefinition;
+    const permissionChecker = {
+      check: vi.fn().mockResolvedValue({
+        allowed: false,
+        error: {
+          code: 'permission_denied' as const,
+          message: 'Denied by test policy.',
+          retryable: false,
+        },
+        source: 'rule_deny' as const,
+      }),
+      addSessionRule: vi.fn(),
+      getMode: vi.fn(() => 'strict' as const),
+      setMode: vi.fn(),
+    };
+
+    const result = await executeToolCall(createCall('run_command', '{}'), createRegistry([forgedTool]), {
+      ...BASE_CONTEXT,
+      permissionChecker,
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'permission_denied' },
+    });
+    expect(permissionChecker.check).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('权限等待期间 archive 进入 uncertain 时，在实际工具副作用前拒绝执行', async () => {
+    let resolvePermission!: (value: { allowed: true; source: 'mode_default' }) => void;
+    const permission = new Promise<{ allowed: true; source: 'mode_default' }>((resolve) => {
+      resolvePermission = resolve;
+    });
+    const execute = vi.fn(async () => createSuccessResult('write_file', {}));
+    const registry = createRegistry([createTestTool({ name: 'write_file', execute })]);
+    let blocked = false;
+
+    const result = executeToolCall(createCall('write_file', '{}'), registry, {
+      ...BASE_CONTEXT,
+      permissionChecker: {
+        check: vi.fn(() => permission),
+        addSessionRule: vi.fn(),
+        getMode: vi.fn(() => 'normal' as const),
+        setMode: vi.fn(),
+      },
+      assertCanExecute: () => {
+        if (blocked) throw new ArchiveIoUncertainError();
+      },
+    });
+
+    blocked = true;
+    resolvePermission({ allowed: true, source: 'mode_default' });
+
+    await expect(result).rejects.toMatchObject({ publicError: { code: 'archive_io_uncertain' } });
+    expect(execute).not.toHaveBeenCalled();
   });
 });
 

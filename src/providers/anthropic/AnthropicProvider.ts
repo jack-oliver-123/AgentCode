@@ -90,13 +90,21 @@ export class AnthropicProvider implements ChatModelProvider {
       let usageCacheReadTokens: number | undefined;
       const toolUses = new Map<number, AnthropicToolUseAccumulator>();
       const streamTimeoutController = new AbortController();
-      const sseIterator = readSseStream(stream, { signal: streamTimeoutController.signal })[Symbol.asyncIterator]();
+      const streamSignal =
+        request.signal === undefined
+          ? streamTimeoutController.signal
+          : AbortSignal.any([request.signal, streamTimeoutController.signal]);
+      const sseIterator = readSseStream(stream, { signal: streamSignal })[Symbol.asyncIterator]();
 
       try {
         while (true) {
           const { done, value: sseEvent } = await readNextSseEvent(sseIterator, this.config.request.timeoutMs, () => {
             streamTimeoutController.abort();
           });
+
+          if (request.signal?.aborted === true) {
+            throw createCancellationError();
+          }
 
           if (done === true) {
             throw createProtocolError('Anthropic provider stream ended before message_stop.');

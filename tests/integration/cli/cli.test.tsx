@@ -215,35 +215,41 @@ describe('TUI App', () => {
 });
 
 describe('bootstrapApp', () => {
-  it.each(['openai', 'anthropic'] as const)('loads %s config and renders the app', async (protocol) => {
-    const workspace = await createTempWorkspace();
-    await writeAgentConfig(
-      workspace.project,
-      `
+  it.each(['openai', 'anthropic'] as const)(
+    'loads %s config and renders the app',
+    async (protocol) => {
+      const workspace = await createTempWorkspace();
+      await writeAgentConfig(
+        workspace.project,
+        `
 protocol: ${protocol}
 model: ${protocol === 'openai' ? 'gpt-4.1' : 'claude-opus-4-8'}
 base_url: ${protocol === 'openai' ? 'https://api.openai.com/v1' : 'https://api.anthropic.com'}
 api_key: sk-test-bootstrap-secret
 `,
-    );
-    let renderedNode: React.ReactNode | undefined;
+      );
+      let renderedNode: React.ReactNode | undefined;
 
-    const app = await bootstrapApp({
-      cwd: workspace.project,
-      homeDir: workspace.home,
-      renderApp: (node) => {
-        renderedNode = node;
-        return createFakeInkInstance();
-      },
-    });
+      const app = await bootstrapApp({
+        cwd: workspace.project,
+        homeDir: workspace.home,
+        renderApp: (node) => {
+          renderedNode = node;
+          return createFakeInkInstance();
+        },
+      });
 
-    expect(app).toBeDefined();
-    expect(React.isValidElement(renderedNode)).toBe(true);
-    if (React.isValidElement<{ resolvedConfig: ResolvedConfig }>(renderedNode)) {
-      expect(renderedNode.props.resolvedConfig.config.protocol).toBe(protocol);
-      expect(renderedNode.props.resolvedConfig.source).toBe('project');
-    }
-  });
+      expect(app).toBeDefined();
+      expect(React.isValidElement(renderedNode)).toBe(true);
+      if (React.isValidElement<{ resolvedConfig: ResolvedConfig }>(renderedNode)) {
+        expect(renderedNode.props.resolvedConfig.config.protocol).toBe(protocol);
+        expect(renderedNode.props.resolvedConfig.source).toBe('project');
+      }
+      app.unmount();
+      await app.waitUntilExit();
+    },
+    15_000,
+  );
 });
 
 describe('runCli', () => {
@@ -348,6 +354,8 @@ function createTestApp(
         estimatedTokens: context.estimatedTokens,
         queueCount: snapshot.queue.count,
         queuePaused: snapshot.queue.paused,
+        activeSkillCount: snapshot.skills.counts.active,
+        activeSkillNames: snapshot.skills.activeNames,
         contextPercent:
           context.contextWindow <= 0 ? 0 : Math.round((context.estimatedTokens / context.contextWindow) * 100),
       };

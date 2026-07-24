@@ -14,10 +14,14 @@ const PREFIX_TABLE: Array<[string, number]> = [
 const DEFAULT_CONTEXT_WINDOW = 128000;
 
 export function lookupContextWindow(model: string): number {
+  return lookupContextWindowStrict(model) ?? DEFAULT_CONTEXT_WINDOW;
+}
+
+export function lookupContextWindowStrict(model: string): number | undefined {
   for (const [prefix, size] of PREFIX_TABLE) {
     if (model.startsWith(prefix)) {
       return size;
     }
   }
-  return DEFAULT_CONTEXT_WINDOW;
+  return undefined;
 }

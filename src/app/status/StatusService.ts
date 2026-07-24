@@ -8,6 +8,7 @@ import type {
   EffectivePermissionMode,
   PermissionMode,
   RunPhase,
+  SkillRuntimeSnapshot,
 } from '../runtime/types.js';
 
 export interface ContextStatus {
@@ -39,6 +40,7 @@ export interface StatusServiceOptions {
   getMemoryStatus: (signal?: AbortSignal) => Promise<MemoryStatusSnapshot>;
   probeGit: (signal?: AbortSignal) => Promise<GitProbeResult>;
   probeMcp: (signal?: AbortSignal) => Promise<McpProbeResult>;
+  probeSkills?: (signal?: AbortSignal) => Promise<SkillRuntimeSnapshot>;
   config: { source: 'project' | 'global'; path: string };
   probeTimeoutMs?: number;
   now?: () => number;
@@ -52,6 +54,8 @@ export interface StatusBarSnapshot {
   queueCount: number;
   queuePaused: boolean;
   contextPercent: number;
+  activeSkillCount: number;
+  activeSkillNames: readonly string[];
 }
 
 export type ProbeSection<T> = ({ status: 'available' } & T) | { status: 'unknown' } | { status: 'unavailable' };
@@ -81,6 +85,7 @@ export interface DetailedStatusSnapshot {
   memory: MemoryStatusSnapshot | { status: 'unavailable' };
   git: ProbeSection<GitProbeResult>;
   mcp: ProbeSection<McpProbeResult>;
+  skills: ProbeSection<SkillRuntimeSnapshot>;
   config: { source: 'project' | 'global'; path: string };
   errors: {
     command?: CommandErrorSnapshot;
@@ -102,6 +107,8 @@ export class StatusService {
       queueCount: app.queue.count,
       queuePaused: app.queue.paused,
       contextPercent: contextPercent(context),
+      activeSkillCount: app.skills.counts.active,
+      activeSkillNames: app.skills.activeNames,
     };
   }
 
@@ -109,10 +116,11 @@ export class StatusService {
     const app = this.options.getAppSnapshot();
     const context = this.options.getContextStatus();
     const timeoutMs = this.options.probeTimeoutMs ?? 1_500;
-    const [git, mcp, memory] = await Promise.all([
+    const [git, mcp, memory, skills] = await Promise.all([
       boundedProbe(this.options.probeGit, timeoutMs),
       boundedProbe(this.options.probeMcp, timeoutMs),
       boundedValue(this.options.getMemoryStatus, timeoutMs),
+      boundedProbe(this.options.probeSkills ?? (async () => app.skills), timeoutMs),
     ]);
 
     return {
@@ -140,6 +148,7 @@ export class StatusService {
       memory: memory.status === 'available' ? memory.value : { status: 'unavailable' },
       git,
       mcp,
+      skills,
       config: { ...this.options.config },
       errors: {
         ...(app.commandError !== undefined ? { command: app.commandError } : {}),

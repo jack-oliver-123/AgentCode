@@ -17,6 +17,7 @@ export type ToolJsonSchemaProperty =
   | {
       type: 'string';
       description: string;
+      enum?: string[];
     }
   | {
       type: 'number' | 'boolean';
@@ -69,6 +70,8 @@ export interface ToolExecutionContext {
   maxOutputBytes: number;
   signal?: AbortSignal;
   permissionChecker?: import('./permissions/types.js').PermissionChecker;
+  /** Rechecked after asynchronous admission work and immediately before a tool side effect. */
+  assertCanExecute?: () => void;
 }
 
 export type ToolExecutionResult<TData = unknown> =
@@ -101,6 +104,7 @@ export interface ToolExecutionError {
 export type ToolErrorCode =
   | 'unknown_tool'
   | 'invalid_arguments'
+  | 'invalid_resource_mode'
   | 'path_outside_workspace'
   | 'file_not_found'
   | 'file_not_text'
@@ -110,4 +114,26 @@ export type ToolErrorCode =
   | 'command_failed'
   | 'command_timeout'
   | 'output_too_large'
+  | 'activation_barrier'
+  | 'ambiguous_activation_batch'
+  | 'skill_not_found'
+  | 'skill_not_active'
+  | 'skill_not_shared'
+  | 'stale_skill_definition'
+  | 'active_skill_budget_exceeded'
+  | 'skill_persistence_not_committed'
+  | 'archive_io_uncertain'
+  | 'archive_limit'
+  | 'skill_resource_unavailable'
+  | 'invalid_resource_path'
+  | 'skill_resource_not_found'
+  | 'skill_resource_not_file'
+  | 'stale_skill_package'
+  | 'stale_skill_resource'
+  | 'materialization_required'
+  | 'materialization_unavailable'
+  | 'materialization_failed'
+  | 'isolated_skill_unavailable'
+  | 'nested_skill_not_supported'
+  | 'cancelled_by_stop'
   | 'tool_internal_error';

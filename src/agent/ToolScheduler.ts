@@ -64,8 +64,11 @@ export async function executeBatches(
   batches: ToolBatch[],
   registry: ToolRegistry,
   context: ToolExecutionContext,
+  assertCanExecute?: () => void,
 ): Promise<Array<{ call: ProviderToolCall; result: ToolExecutionResult; durationMs: number }>> {
   const results: Array<{ call: ProviderToolCall; result: ToolExecutionResult; durationMs: number }> = [];
+  const executionContext: ToolExecutionContext =
+    assertCanExecute === undefined ? context : { ...context, assertCanExecute };
 
   for (const batch of batches) {
     // abort 后后续 batch 不再开始
@@ -77,7 +80,7 @@ export async function executeBatches(
             ok: false,
             toolName: call.name,
             error: {
-              code: 'tool_internal_error',
+              code: 'cancelled_by_stop',
               message: 'Execution cancelled.',
               retryable: false,
             },
@@ -90,10 +93,11 @@ export async function executeBatches(
     }
 
     if (batch.mode === 'concurrent') {
+      assertCanExecute?.();
       const settled = await Promise.allSettled(
         batch.calls.map(async (call) => {
           const start = Date.now();
-          const result = await executeToolCall(call, registry, context);
+          const result = await executeToolCall(call, registry, executionContext);
           return { call, result, durationMs: Date.now() - start };
         }),
       );
@@ -106,13 +110,16 @@ export async function executeBatches(
           // 不应发生（executeToolCall 内部 catch），但防御性处理
           const batchCall = batch.calls[i]!;
           const publicError = toPublicError(outcome.reason);
+          if (publicError.code === 'archive_io_uncertain' || publicError.code === 'archive_limit') {
+            throw outcome.reason;
+          }
           results.push({
             call: batchCall,
             result: {
               ok: false,
               toolName: batchCall.name,
               error: {
-                code: 'tool_internal_error',
+              code: 'cancelled_by_stop',
                 message: publicError.message,
                 retryable: false,
               },
@@ -143,8 +150,9 @@ export async function executeBatches(
           continue;
         }
 
+        assertCanExecute?.();
         const start = Date.now();
-        const result = await executeToolCall(call, registry, context);
+        const result = await executeToolCall(call, registry, executionContext);
         results.push({ call, result, durationMs: Date.now() - start });
       }
     }

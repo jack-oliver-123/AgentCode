@@ -18,6 +18,7 @@ export function parseCommandInput<TCommand extends CommandDescriptor>(
   rawInput: string,
   registry: CommandRegistryView<TCommand>,
 ): CommandParseResult<TCommand> {
+  const capturedRegistry = captureRegistryView(registry);
   const raw = rawInput.trim();
   if (raw.length === 0) return { kind: 'empty', consumed: false };
   if (!raw.startsWith('/')) return { kind: 'text', text: raw, consumed: false };
@@ -27,10 +28,10 @@ export function parseCommandInput<TCommand extends CommandDescriptor>(
   const invokedAs = raw.slice(1, nameEnd);
   const argumentStart = findArgumentStart(raw, nameEnd);
   const rawArguments = raw.slice(argumentStart);
-  const command = /^[A-Za-z][A-Za-z0-9-]*$/u.test(invokedAs) ? registry.lookup(invokedAs) : undefined;
+  const command = /^[A-Za-z][A-Za-z0-9-]*$/u.test(invokedAs) ? capturedRegistry.lookup(invokedAs) : undefined;
 
   if (command === undefined) {
-    const suggestions = registry.suggest(invokedAs, 3).map((candidate) => candidate.metadata.name);
+    const suggestions = capturedRegistry.suggest(invokedAs, 3).map((candidate) => candidate.metadata.name);
     const suggestionText = suggestions.length === 0 ? '' : ` 你是否想使用：${suggestions.map((name) => `/${name}`).join('、')}？`;
     return {
       kind: 'error',
@@ -78,6 +79,12 @@ export function parseCommandInput<TCommand extends CommandDescriptor>(
       command,
     },
   };
+}
+
+function captureRegistryView<TCommand extends CommandDescriptor>(
+  registry: CommandRegistryView<TCommand>,
+): CommandRegistryView<TCommand> {
+  return registry.capture?.() ?? registry;
 }
 
 export function tokenizeCommandArguments(rawArguments: string, positionOffset = 0): ArgumentTokenizationResult {
