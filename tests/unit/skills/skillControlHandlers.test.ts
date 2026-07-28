@@ -14,6 +14,7 @@ import { createSkillControlHandlers } from '../../../src/app/skills/skillControl
 import type { SkillCatalogSnapshot, SkillDefinition, SkillPackageSnapshot } from '../../../src/app/skills/types.js';
 import type { SessionArchiveActivity } from '../../../src/session/archiveSchema.js';
 import type { SessionArchivePort } from '../../../src/session/SessionArchive.js';
+import type { ChatMessage, ProviderTextMessage } from '../../../src/providers/types.js';
 import { createStaticRegistry } from '../../../src/tools/registry.js';
 import type { ProviderToolCall, ToolDefinition, ToolExecutionResult } from '../../../src/tools/types.js';
 
@@ -31,6 +32,35 @@ describe('skillControlHandlers', () => {
       data: { status: 'activated', name: 'commit', packageHash: HASH },
     });
     expect(harness.runtime.snapshot.activeShared).toHaveLength(1);
+  });
+
+  it('将当前非 steer 用户请求作为 shared Skill 的结构化调用绑定', async () => {
+    const harness = await createHarness([makeDefinition('commit')]);
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'previous request' },
+      { role: 'user', content: 'current request' },
+      { role: 'user', content: 'late steer', provenance: 'steer' },
+    ];
+
+    const output = await dispatch(
+      harness,
+      'activate_skill',
+      '{"name":"commit"}',
+      messages,
+    ) as ToolExecutionResult & { readonly continuationMessages?: readonly ProviderTextMessage[] };
+
+    expect(output.continuationMessages).toEqual([
+      expect.objectContaining({
+        role: 'user',
+        provenance: 'skill-invocation',
+        uiText: 'Skill commit',
+        content: expect.stringContaining('"arguments":"current request"'),
+      }),
+    ]);
+    expect(output.continuationMessages?.[0]?.content).toContain(
+      '"positional":[null,null,null,null,null,null,null,null,null,null]',
+    );
+    expect(output.continuationMessages?.[0]?.content).not.toContain('late steer');
   });
 
   it('对 active pinned package 读取 UTF-8 resource，并返回 hash provenance', async () => {
@@ -198,6 +228,11 @@ describe('skillControlHandlers', () => {
     expect(runtime.snapshot.activeChild).toBeUndefined();
     expect(run).toHaveBeenCalledWith(expect.objectContaining({
       parentMessages: [{ role: 'user', content: 'parent request' }],
+      invocation: expect.objectContaining({
+        role: 'user',
+        provenance: 'skill-invocation',
+        content: expect.stringContaining('"arguments":"parent request"'),
+      }),
       consumeSteer,
     }));
   });
@@ -245,25 +280,7 @@ describe('skillControlHandlers', () => {
     const context = { environment, messages: [{ role: 'user' as const, content: 'parent request' }] };
 
     const first = await collectControlDispatch(runtime.controlToolPort.dispatch(firstCall, context));
-    runtime.endTopLevelRun('run-1');
-    await runtime.beginTopLevelRun({
-      runId: 'run-2',
-      catalog,
-      mode: 'default',
-      ordinaryToolRegistry: createStaticRegistry([tool('read_file')]),
-      modelContextTokens: 128_000,
-    });
-    const retryEnvironment = runtime.resolveEnvironment({
-      runId: 'run-2',
-      iteration: 1,
-      model: 'test-model',
-      modelContextTokens: 128_000,
-      systemPromptInput: {},
-    });
-    const second = await collectControlDispatch(runtime.controlToolPort.dispatch(retryCall, {
-      ...context,
-      environment: retryEnvironment,
-    }));
+    const second = await collectControlDispatch(runtime.controlToolPort.dispatch(retryCall, context));
 
     expect(first.result).toMatchObject({
       ok: false,
@@ -280,10 +297,87 @@ describe('skillControlHandlers', () => {
     expect(activities[2]).toEqual(activities[1]);
     expect(activities[3]).toEqual(activities[1]);
   });
+
+  it('不会把上一顶层请求未提交的 isolated 结果返回给新请求', async () => {
+    const definition = makeDefinition('test', { execution: 'isolated' });
+    const catalog = createCatalog([definition]);
+    const statuses = ['committed', 'not_committed', 'not_committed'] as const;
+    let statusIndex = 0;
+    const archive: SessionArchivePort = {
+      append: async () => undefined,
+      appendActivity: vi.fn(async () => ({ status: statuses[statusIndex++] ?? 'committed' })),
+      reconcile: async () => ({ status: 'committed' as const }),
+      assertReady: () => undefined,
+      state: 'ready',
+    };
+    const run = vi.fn((request: SkillRunControllerRequest) => {
+      const currentRequest = [...request.parentMessages]
+        .reverse()
+        .find((message) => message.role === 'user' && message.provenance === undefined);
+      return completedChildRun(request, `summary for ${currentRequest?.content ?? 'missing request'}`);
+    });
+    const runtime = new SkillSessionRuntime({
+      sessionId: 'session-1',
+      archive,
+      getCatalogSnapshot: () => catalog,
+      skillRunController: { run },
+      now: () => 10,
+    });
+    await runtime.beginTopLevelRun({
+      runId: 'run-1',
+      catalog,
+      mode: 'default',
+      ordinaryToolRegistry: createStaticRegistry([tool('read_file')]),
+      modelContextTokens: 128_000,
+    });
+    const firstEnvironment = runtime.resolveEnvironment({
+      runId: 'run-1',
+      iteration: 1,
+      model: 'test-model',
+      modelContextTokens: 128_000,
+      systemPromptInput: {},
+    });
+    const first = await collectControlDispatch(runtime.controlToolPort.dispatch(
+      { id: 'call-1', name: 'activate_skill', argumentsText: '{"name":"test"}' },
+      { environment: firstEnvironment, messages: [{ role: 'user', content: 'first request' }] },
+    ));
+    runtime.endTopLevelRun('run-1');
+    await runtime.beginTopLevelRun({
+      runId: 'run-2',
+      catalog,
+      mode: 'default',
+      ordinaryToolRegistry: createStaticRegistry([tool('read_file')]),
+      modelContextTokens: 128_000,
+    });
+    const secondEnvironment = runtime.resolveEnvironment({
+      runId: 'run-2',
+      iteration: 1,
+      model: 'test-model',
+      modelContextTokens: 128_000,
+      systemPromptInput: {},
+    });
+    const second = await collectControlDispatch(runtime.controlToolPort.dispatch(
+      { id: 'call-2', name: 'activate_skill', argumentsText: '{"name":"test"}' },
+      { environment: secondEnvironment, messages: [{ role: 'user', content: 'second request' }] },
+    ));
+
+    expect(first.result).toMatchObject({
+      ok: false,
+      error: { code: 'skill_persistence_not_committed', retryable: true },
+    });
+    expect(second.result).toMatchObject({
+      ok: true,
+      data: { status: 'completed', summary: 'summary for second request' },
+    });
+    expect(JSON.stringify(second.result)).not.toContain('summary for first request');
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[0]?.[0].skillRunId).not.toBe(run.mock.calls[1]?.[0].skillRunId);
+  });
 });
 
 async function* completedChildRun(
   request: SkillRunControllerRequest,
+  summary = 'child summary',
 ): AsyncGenerator<SkillRunEvent, SkillRunControllerResult, undefined> {
   const childArchiveRef = `archive/${request.skillRunId}.jsonl`;
   yield {
@@ -301,7 +395,7 @@ async function* completedChildRun(
     packageHash: request.definition.packageHash,
     skillRunId: request.skillRunId,
     childArchiveRef,
-    summary: 'child summary',
+    summary,
     fallback: false,
     createdAt: 11,
   };
@@ -382,9 +476,10 @@ async function dispatch(
   harness: Awaited<ReturnType<typeof createHarness>>,
   name: string,
   argumentsText: string,
+  messages: readonly ChatMessage[] = [{ role: 'user', content: 'current request' }],
 ): Promise<ToolExecutionResult> {
   const call: ProviderToolCall = { id: `call-${name}-${argumentsText}`, name, argumentsText };
-  const generator = harness.port.dispatch(call, { environment: harness.environment, messages: [] });
+  const generator = harness.port.dispatch(call, { environment: harness.environment, messages });
   while (true) {
     const next = await generator.next();
     if (next.done) return next.value;

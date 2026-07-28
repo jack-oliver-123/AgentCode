@@ -1,5 +1,9 @@
-import type { ControlToolHandlers } from '../../agent/ControlToolRegistry.js';
+import type {
+  ControlToolExecutionResult,
+  ControlToolHandlers,
+} from '../../agent/ControlToolRegistry.js';
 import type { AgentControlDispatchContext, AgentLoopEvent } from '../../agent/types.js';
+import type { ProviderTextMessage } from '../../providers/types.js';
 import type { ToolErrorCode, ToolExecutionError, ToolExecutionResult } from '../../tools/types.js';
 import type { SkillSessionRuntime } from './SkillSessionRuntime.js';
 
@@ -27,6 +31,18 @@ export function createSkillControlHandlers(
           retryable: false,
         });
       }
+      const binding = options.runtime.prepareModelInvocationBinding({
+        runId,
+        name: call.input.name,
+        messages: context.messages,
+      });
+      if (!binding.ok) {
+        return failure(call.name, {
+          code: binding.code === 'skill_not_found' ? 'skill_not_found' : 'invalid_arguments',
+          message: binding.message,
+          retryable: false,
+        });
+      }
       const result = await options.runtime.activateShared({
         runId,
         name: call.input.name,
@@ -41,7 +57,7 @@ export function createSkillControlHandlers(
             name: result.active.name,
             sourceId: result.active.sourceId,
             packageHash: result.active.packageHash,
-          });
+          }, [binding.message]);
         case 'not_committed':
           return failure(call.name, {
             code: 'skill_persistence_not_committed',
@@ -106,8 +122,18 @@ function toToolErrorCode(code: string): ToolErrorCode {
   }
 }
 
-function success(toolName: string, data: unknown): ToolExecutionResult {
-  return { ok: true, toolName, data, meta: { durationMs: 0, timedOut: false } };
+function success(
+  toolName: string,
+  data: unknown,
+  continuationMessages?: readonly ProviderTextMessage[],
+): ControlToolExecutionResult {
+  return {
+    ok: true,
+    toolName,
+    data,
+    meta: { durationMs: 0, timedOut: false },
+    ...(continuationMessages === undefined ? {} : { continuationMessages }),
+  };
 }
 
 function failure(toolName: string, error: ToolExecutionError): ToolExecutionResult {

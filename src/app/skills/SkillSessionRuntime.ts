@@ -8,6 +8,7 @@ import type {
   AgentLoopEvent,
   SkillRunEvent,
 } from '../../agent/types.js';
+import type { ChatMessage, ProviderTextMessage } from '../../providers/types.js';
 import type { SystemPromptModule } from '../../system-prompt/types.js';
 import type { ToolErrorCode, ToolExecutionResult, ToolRegistry } from '../../tools/types.js';
 import {
@@ -129,6 +130,7 @@ type ModelIsolatedTerminalEvent = Extract<
 
 interface PendingModelIsolatedRun {
   readonly parentRunId: string;
+  readonly invocationFingerprint: string;
   readonly started: Extract<SkillSessionArchiveActivity, { type: 'skill.run.started' }>;
   terminal?: {
     readonly activity: SkillTerminalArchiveActivity;
@@ -300,6 +302,68 @@ export class SkillSessionRuntime {
 
   getRunDefinition(runId: string, name: string): SkillDefinition | undefined {
     return this.#runs.get(runId)?.snapshot.packagesByName.get(name);
+  }
+
+  prepareModelInvocationBinding(input: {
+    readonly runId: string;
+    readonly name: string;
+    readonly messages: readonly ChatMessage[];
+  }):
+    | {
+        readonly ok: true;
+        readonly message: ProviderTextMessage;
+        readonly fingerprint: string;
+      }
+    | {
+        readonly ok: false;
+        readonly code: 'skill_not_found' | 'skill_request_unavailable' | 'skill_arguments_too_large';
+        readonly message: string;
+      } {
+    const definition = this.getRunDefinition(input.runId, input.name);
+    if (definition === undefined) {
+      return {
+        ok: false,
+        code: 'skill_not_found',
+        message: `Skill "${input.name}" is not in the pinned run catalog.`,
+      };
+    }
+    const currentRequest = [...input.messages]
+      .reverse()
+      .find(
+        (message): message is ProviderTextMessage & { readonly role: 'user' } =>
+          message.role === 'user' && message.provenance !== 'steer',
+      );
+    if (currentRequest === undefined || currentRequest.provenance !== undefined) {
+      return {
+        ok: false,
+        code: 'skill_request_unavailable',
+        message: 'The current user request is unavailable for Skill invocation binding.',
+      };
+    }
+    const binding = this.#renderer.renderInvocationBinding({
+      definition,
+      rawArguments: currentRequest.content,
+      argv: [],
+      trigger: 'model',
+    });
+    if (!binding.ok) {
+      return {
+        ok: false,
+        code: 'skill_arguments_too_large',
+        message: 'The current user request exceeds the Skill invocation argument limit.',
+      };
+    }
+    const message: ProviderTextMessage = Object.freeze({
+      role: 'user',
+      content: binding.content,
+      provenance: 'skill-invocation',
+      uiText: `Skill ${definition.name}`,
+    });
+    return Object.freeze({
+      ok: true,
+      message,
+      fingerprint: createHash('sha256').update(binding.content, 'utf8').digest('hex'),
+    });
   }
 
   getActiveRunDefinition(runId: string, name: string): SkillDefinition | undefined {
@@ -523,29 +587,47 @@ export class SkillSessionRuntime {
     if (this.#activeChild !== undefined) {
       return controlFailure(call.name, 'isolated_skill_unavailable', 'Another isolated Skill is already active.');
     }
-    const binding = this.#renderer.renderInvocationBinding({
-      definition,
-      rawArguments: '',
-      argv: [],
-      trigger: 'model',
+    const binding = this.prepareModelInvocationBinding({
+      runId: context.environment.runSnapshotId,
+      name: definition.name,
+      messages: context.messages,
     });
     if (!binding.ok) {
-      return controlFailure(call.name, 'tool_internal_error', 'Unable to render the isolated Skill invocation.');
+      return controlFailure(
+        call.name,
+        binding.code === 'skill_not_found' ? 'skill_not_found' : 'invalid_arguments',
+        binding.message,
+      );
     }
 
     const pendingRuns = [...this.#pendingModelIsolatedRuns.values()];
     let pending = pendingRuns.find(
       (candidate) =>
+        candidate.parentRunId === context.environment.runSnapshotId &&
+        candidate.invocationFingerprint === binding.fingerprint &&
         candidate.started.name === definition.name &&
         candidate.started.sourceId === definition.source.sourceId &&
         candidate.started.packageHash === definition.packageHash,
     );
     if (pending === undefined && pendingRuns.length > 0) {
-      return controlFailure(
-        call.name,
-        'tool_internal_error',
-        'Another isolated Skill transaction is still pending in this session.',
-      );
+      for (const stale of pendingRuns) {
+        const staleSkillRunId = stale.started.skillRunId;
+        const settlement = this.#commitPendingModelIsolatedRun(
+          call.name,
+          stale,
+          context.assertCanExecute,
+        );
+        let settlementResult: ToolExecutionResult;
+        while (true) {
+          const next = await settlement.next();
+          if (next.done) {
+            settlementResult = next.value;
+            break;
+          }
+          yield next.value;
+        }
+        if (this.#pendingModelIsolatedRuns.has(staleSkillRunId)) return settlementResult;
+      }
     }
     const skillRunId = pending?.started.skillRunId ?? stableRecordId(
       this.#sessionId,
@@ -560,6 +642,7 @@ export class SkillSessionRuntime {
     if (pending === undefined) {
       pending = {
         parentRunId: context.environment.runSnapshotId,
+        invocationFingerprint: binding.fingerprint,
         started: {
           type: 'skill.run.started',
           recordId: `${skillRunId}-started`,
@@ -607,10 +690,7 @@ export class SkillSessionRuntime {
         definition,
         parentMessages: context.messages,
         invocation: {
-          role: 'user',
-          content: binding.content,
-          provenance: 'skill-invocation',
-          uiText: `Skill ${definition.name}`,
+          ...binding.message,
         },
         mode: run.snapshot.mode,
         ...(context.signal === undefined ? {} : { signal: context.signal }),

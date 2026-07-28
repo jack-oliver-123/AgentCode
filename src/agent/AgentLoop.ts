@@ -9,14 +9,17 @@ import type {
   RetryConfig,
   ToolExecutionResult,
 } from './types.js';
-import type { ProviderEvent, ProviderRequest } from '../providers/types.js';
+import type { ProviderEvent, ProviderRequest, ProviderTextMessage } from '../providers/types.js';
 import type { ToolExecutionContext, ToolRegistry } from '../tools/types.js';
 import type { PublicError } from '../shared/errors.js';
 import { checkStopCondition } from './stopCondition.js';
 import { createBatches, executeBatches } from './ToolScheduler.js';
 import { toPublicError } from '../shared/errors.js';
 import { enhanceToolDeclarations } from '../system-prompt/enhanceToolDeclarations.js';
-import { ACTIVATE_SKILL_TOOL_NAME } from './ControlToolRegistry.js';
+import {
+  ACTIVATE_SKILL_TOOL_NAME,
+  type ControlToolExecutionResult,
+} from './ControlToolRegistry.js';
 
 const SUBMIT_PLAN_TOOL_NAME = 'submit_plan';
 
@@ -247,6 +250,10 @@ export async function* runAgentLoop(
         messages.push(toolResultMessage);
       }
 
+      for (const { continuationMessages } of allResults) {
+        if (continuationMessages !== undefined) messages.push(...continuationMessages);
+      }
+
       if (steerAfterResponse.length > 0) {
         messages.push(formatSteerGuidance(steerAfterResponse));
         yield { type: 'steer.consumed', items: steerAfterResponse };
@@ -469,6 +476,7 @@ interface ExecutedToolCall {
   readonly call: ProviderToolCall;
   readonly result: ToolExecutionResult;
   readonly durationMs: number;
+  readonly continuationMessages?: readonly ProviderTextMessage[];
 }
 
 async function resolveIterationEnvironment(
@@ -677,14 +685,31 @@ async function* executeControlCall(
     assertCanExecute?.();
     const next = await generator.next();
     if (next.done) {
+      const { result, continuationMessages } = splitControlExecutionResult(next.value);
       return {
         call,
-        result: next.value,
+        result,
         durationMs: Math.max(0, Date.now() - startedAt),
+        ...(continuationMessages === undefined ? {} : { continuationMessages }),
       };
     }
     yield next.value;
   }
+}
+
+function splitControlExecutionResult(value: ControlToolExecutionResult): {
+  readonly result: ToolExecutionResult;
+  readonly continuationMessages?: readonly ProviderTextMessage[];
+} {
+  const { continuationMessages, ...result } = value;
+  if (continuationMessages === undefined) return { result: result as ToolExecutionResult };
+  const validated = continuationMessages.map((message) => {
+    if (message.role !== 'user' || message.provenance !== 'skill-invocation') {
+      throw new Error('Control continuation messages must be user-role Skill invocation bindings.');
+    }
+    return { ...message };
+  });
+  return { result: result as ToolExecutionResult, continuationMessages: validated };
 }
 
 function cloneProviderMessages(messages: readonly ProviderMessage[]): readonly ProviderMessage[] {

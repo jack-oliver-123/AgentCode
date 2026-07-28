@@ -107,7 +107,7 @@ export class SkillHistoryBuilder {
   }
 
   #estimateMessages(messages: readonly ChatMessage[]): number {
-    return messages.reduce((total, message) => total + this.#estimate(message.content), 0);
+    return messages.reduce((total, message) => total + this.#estimate(JSON.stringify(message)), 0);
   }
 }
 

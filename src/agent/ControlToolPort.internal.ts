@@ -12,6 +12,7 @@ import type {
 import {
   ACTIVATE_SKILL_TOOL_NAME,
   type ActivateSkillControlInput,
+  type ControlToolExecutionResult,
   type ControlToolHandlers,
   type ControlToolPort,
   READ_SKILL_RESOURCE_TOOL_NAME,
@@ -80,7 +81,7 @@ async function* dispatchControlTool<TContext, TEvent>(
   context: TContext,
   handlers: ControlToolHandlers<TContext, TEvent>,
   enabledTools: ReadonlySet<ReservedControlToolName>,
-): AsyncGenerator<TEvent, ToolExecutionResult> {
+): AsyncGenerator<TEvent, ControlToolExecutionResult> {
   if (!isReservedControlToolName(call.name) || !enabledTools.has(call.name)) {
     return createErrorResult(call.name, {
       code: 'unknown_tool',

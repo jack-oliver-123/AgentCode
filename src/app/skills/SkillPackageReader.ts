@@ -412,7 +412,12 @@ async function scanPackage(packageDirectory: string): Promise<ScannedEntry[]> {
       if (normalizedName.length === 0 || normalizedName === '.' || normalizedName === '..' || normalizedName.includes('/')) {
         throw new PackageReadError('unsafe_package_entry', 'Skill package contains an unsafe entry name.');
       }
-      const resourcePath = prefix.length === 0 ? normalizedName : `${prefix}/${normalizedName}`;
+      const candidatePath = prefix.length === 0 ? normalizedName : `${prefix}/${normalizedName}`;
+      const normalizedPath = normalizeSkillResourcePath(candidatePath);
+      if (!normalizedPath.ok) {
+        throw new PackageReadError('unsafe_package_entry', 'Skill package contains an unsafe entry name.');
+      }
+      const resourcePath = normalizedPath.path;
       if (normalizedPaths.has(resourcePath)) {
         throw new PackageReadError('duplicate_normalized_path', 'Skill package paths collide after normalization.');
       }

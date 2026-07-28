@@ -32,7 +32,7 @@ import {
   type SkillRunArchiveRecovery,
   type SkillRunArchiveRecord,
 } from './SkillRunArchive.js';
-import { getResultSummaryTokenBudget } from './limits.js';
+import { getResultSummaryTokenBudget, getSummaryInputTokenBudget } from './limits.js';
 import type { SkillDefinition } from './types.js';
 
 export interface SkillRunArchiveOperationPort {
@@ -472,11 +472,16 @@ export class SkillRunController implements SkillRunControllerPort {
     }
     let summary = '';
     let completed = false;
+    const summaryInput = truncateToTokenBudget(
+      finalText,
+      getSummaryInputTokenBudget(contextWindowTokens),
+      this.#resultTokenEstimator,
+    );
     try {
       for await (const event of provider.stream({
         model: modelId,
         system: 'Summarize the child Skill result faithfully and concisely. Do not call tools.',
-        messages: [{ role: 'user', content: finalText }],
+        messages: [{ role: 'user', content: summaryInput }],
         thinking: { enabled: false },
         tools: [],
         toolChoice: 'none',
