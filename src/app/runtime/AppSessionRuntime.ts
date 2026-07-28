@@ -6,6 +6,7 @@ import type {
   SubmitUserTextOptions,
 } from '../../session/ChatSessionController.js';
 import type { ChatSessionEvent, ChatSessionState } from '../../session/types.js';
+import { ArchiveIoUncertainError } from '../../session/SessionArchive.js';
 import type {
   QueueAddIdentity,
   QueueMutationIdentity,
@@ -85,6 +86,7 @@ interface QueueWorkCompletion {
   readonly status: 'completed' | 'failed';
   readonly durableTurn: boolean;
   readonly message?: string;
+  readonly ioUncertain?: true;
 }
 
 interface LaunchedQueueWork {
@@ -107,6 +109,7 @@ export class AppSessionRuntime implements InputWorkspacePort {
   private drainPromise: Promise<void> | undefined;
   private queueDraining = false;
   private readonly queueDrainInhibitedSessions = new Set<string>();
+  private readonly archiveFaultedSessions = new Set<string>();
   private stopRequested = false;
   private admissionPending: Promise<void> = Promise.resolve();
   private disposing = false;
@@ -129,6 +132,11 @@ export class AppSessionRuntime implements InputWorkspacePort {
     return this.serializeAdmission(async () => {
       await this.awaitPresentedIdleSettlement();
       return this.workspace.withActiveSession(sessionId, async (active) => {
+        try {
+          this.assertSessionExecutionReady(active.session.id);
+        } catch (error) {
+          return { accepted: false, reason: errorMessage(error) };
+        }
         if (this.isQueueDrainInhibited(active.session.id)) {
           return { accepted: false, reason: 'queue_pause_not_committed' };
         }
@@ -180,6 +188,7 @@ export class AppSessionRuntime implements InputWorkspacePort {
       await this.awaitPresentedIdleSettlement();
       return this.workspace.withActiveSession(input.sessionId, async (active) => {
         try {
+          this.assertSessionExecutionReady(active.session.id);
           active.queue.assertReady();
           active.controller.assertExecutionReady?.();
           await input.validate();
@@ -229,6 +238,7 @@ export class AppSessionRuntime implements InputWorkspacePort {
     return this.serializeAdmission(() =>
       this.workspace.withActiveSession(sessionId, async (active) => {
         try {
+          this.assertSessionExecutionReady(active.session.id);
           const queue = active.queue;
           queue.assertReady();
           let result = await queue.add(text, active.session.agentMode, identity);
@@ -258,11 +268,68 @@ export class AppSessionRuntime implements InputWorkspacePort {
     );
   }
 
+  async queueRemove(
+    index: number,
+    input: {
+      readonly expectedSessionId?: string;
+      readonly expectedVersion?: number;
+      readonly identity?: QueueMutationIdentity;
+    } = {},
+  ): Promise<SessionQueueItem | undefined> {
+    const sessionId = input.expectedSessionId ?? this.workspace.getActiveSnapshot().id;
+    return this.serializeAdmission(() =>
+      this.workspace.withActiveSession(sessionId, async (active) => {
+        this.assertSessionExecutionReady(active.session.id);
+        active.controller.assertExecutionReady?.();
+        const queue = active.queue;
+        queue.assertReady();
+        if (input.expectedVersion !== undefined && queue.snapshot().version !== input.expectedVersion) {
+          throw new Error('Queue changed before removal.');
+        }
+        let removed = await queue.remove(index, input.identity);
+        if (removed.status === 'not_committed') {
+          removed = await queue.remove(index, { mutationId: removed.mutationId });
+        }
+        if (removed.status !== 'committed') throw new Error(queueCommitFailure(removed));
+        this.publishQueue(active);
+        return removed.item;
+      }),
+    );
+  }
+
+  async queueClear(
+    input: {
+      readonly expectedSessionId?: string;
+      readonly expectedVersion?: number;
+      readonly identity?: QueueMutationIdentity;
+    } = {},
+  ): Promise<void> {
+    const sessionId = input.expectedSessionId ?? this.workspace.getActiveSnapshot().id;
+    await this.serializeAdmission(() =>
+      this.workspace.withActiveSession(sessionId, async (active) => {
+        this.assertSessionExecutionReady(active.session.id);
+        active.controller.assertExecutionReady?.();
+        const queue = active.queue;
+        queue.assertReady();
+        if (input.expectedVersion !== undefined && queue.snapshot().version !== input.expectedVersion) {
+          throw new Error('Queue changed before clear.');
+        }
+        let cleared = await queue.clear(input.identity);
+        if (cleared.status === 'not_committed') {
+          cleared = await queue.clear({ mutationId: cleared.mutationId });
+        }
+        if (cleared.status !== 'committed') throw new Error(queueCommitFailure(cleared));
+        this.publishQueue(active);
+      }),
+    );
+  }
+
   async queueRun(identity: QueueMutationIdentity = {}): Promise<void> {
     const sessionId = this.workspace.getActiveSnapshot().id;
     await this.serializeAdmission(() =>
       this.workspace.withActiveSession(sessionId, async (active) => {
         const { controller, queue } = active;
+        this.assertSessionExecutionReady(active.session.id);
         queue.assertReady();
         controller.assertExecutionReady?.();
         let resumed = await queue.resume(identity);
@@ -313,6 +380,7 @@ export class AppSessionRuntime implements InputWorkspacePort {
 
   async pauseQueue(): Promise<void> {
     const sessionId = this.workspace.getActiveSnapshot().id;
+    this.assertSessionExecutionReady(sessionId);
     const queue = this.workspace.getActiveQueue();
     await this.pauseQueueForSession(sessionId, queue);
   }
@@ -334,6 +402,7 @@ export class AppSessionRuntime implements InputWorkspacePort {
     const sessionId = this.workspace.getActiveSnapshot().id;
     return this.serializeAdmission(() =>
       this.workspace.withActiveSession(sessionId, async (active) => {
+        this.assertSessionExecutionReady(active.session.id);
         active.queue.assertReady();
         active.controller.assertExecutionReady?.();
         for await (const event of active.controller.compactContext(instructions)) {
@@ -599,6 +668,9 @@ export class AppSessionRuntime implements InputWorkspacePort {
       return this.failQueuedItem(item, active, error);
     }
     if (completion.durableTurn) await this.recordTurn(active.session.id);
+    if (completion.ioUncertain === true) {
+      return this.freezeQueuedItemAfterArchiveUncertainty(item, active, completion.message);
+    }
     if (completion.status !== 'completed' || completion.state.status !== 'idle') {
       return this.failQueuedItem(
         item,
@@ -681,8 +753,34 @@ export class AppSessionRuntime implements InputWorkspacePort {
           : next.value.status === 'committed'
             ? skillResultFailureMessage(next.value.result)
             : `Skill turn persistence is ${next.value.status}.`;
-      return { state, status: 'failed', durableTurn: next.value.status === 'committed', message };
+      const ioUncertain =
+        next.value.status === 'uncertain' || state.lastError?.code === 'archive_io_uncertain';
+      return {
+        state,
+        status: 'failed',
+        durableTurn: next.value.status === 'committed',
+        message,
+        ...(ioUncertain ? { ioUncertain: true as const } : {}),
+      };
     }
+  }
+
+  private async freezeQueuedItemAfterArchiveUncertainty(
+    _item: SessionQueueItem,
+    active: ActiveSessionWorkspaceContext<RuntimeSessionController>,
+    message: string | undefined,
+  ): Promise<boolean> {
+    this.archiveFaultedSessions.add(active.session.id);
+    this.setQueueDrainInhibited(active.session.id, true);
+    const paused = await this.pauseQueueWithRetry(active.queue);
+    this.setQueueDrainInhibited(active.session.id, true);
+    this.publishQueue(active);
+    if (paused.status !== 'committed') {
+      this.reportQueueFailure(new Error(queueCommitFailure(paused)));
+      return false;
+    }
+    this.reportQueueFailure(new Error(message ?? 'Child Skill archive state is uncertain; Queue drain is frozen.'));
+    return false;
   }
 
   private async failQueuedItem(
@@ -691,6 +789,17 @@ export class AppSessionRuntime implements InputWorkspacePort {
     error: unknown,
   ): Promise<boolean> {
     this.setQueueDrainInhibited(active.session.id, true);
+    try {
+      this.assertSessionExecutionReady(active.session.id);
+      active.controller.assertExecutionReady?.();
+    } catch (gateError) {
+      if (gateError instanceof ArchiveIoUncertainError) {
+        return this.freezeQueuedItemAfterArchiveUncertainty(item, active, errorMessage(gateError));
+      }
+      this.publishQueue(active);
+      this.reportQueueFailure(gateError);
+      return false;
+    }
     try {
       const queue = active.queue;
       let failed = await queue.fail(item.queueItemId);
@@ -718,6 +827,7 @@ export class AppSessionRuntime implements InputWorkspacePort {
     identity: QueueAddIdentity,
   ): Promise<RouteAcceptance> {
     try {
+      this.assertSessionExecutionReady(active.session.id);
       const { queue } = active;
       queue.assertReady();
       let result = await queue.addSkill(payload, active.session.agentMode, identity);
@@ -871,6 +981,10 @@ export class AppSessionRuntime implements InputWorkspacePort {
 
   private isQueueDrainInhibited(sessionId = this.workspace.getActiveSnapshot().id): boolean {
     return this.queueDrainInhibitedSessions.has(sessionId);
+  }
+
+  private assertSessionExecutionReady(sessionId: string): void {
+    if (this.archiveFaultedSessions.has(sessionId)) throw new ArchiveIoUncertainError();
   }
 
   private setQueueDrainInhibited(sessionId: string, inhibited: boolean): void {

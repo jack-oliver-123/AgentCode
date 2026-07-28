@@ -21,6 +21,7 @@ import type {
   ToolRegistry,
 } from '../../tools/types.js';
 import type { SkillTerminalArchiveActivity } from '../../session/archiveSchema.js';
+import { ArchiveIoUncertainError } from '../../session/SessionArchive.js';
 import { SkillHistoryBuilder } from './SkillHistoryBuilder.js';
 import { SkillModelResolver } from './SkillModelResolver.js';
 import { SkillPromptRenderer } from './SkillPromptRenderer.js';
@@ -37,12 +38,12 @@ import type { SkillDefinition } from './types.js';
 export interface SkillRunArchiveOperationPort {
   readonly operationId: string;
   append(record: SkillRunArchiveRecord): Promise<SkillRunAppendResult>;
-  finish(): void;
+  finish(): void | Promise<void>;
 }
 
 export interface SkillRunArchivePort {
   readonly filePath: string;
-  readonly state: 'open' | 'terminal';
+  readonly state: 'open' | 'terminal' | 'archive_io_uncertain';
   readonly recovery?: SkillRunArchiveRecovery;
   append(record: SkillRunArchiveRecord): Promise<SkillRunAppendResult>;
   finish(record: SkillRunArchiveRecord): Promise<SkillRunAppendResult>;
@@ -51,7 +52,7 @@ export interface SkillRunArchivePort {
     readonly abortController?: AbortController;
   }): Promise<
     | { readonly ok: true; readonly operation: SkillRunArchiveOperationPort }
-    | { readonly ok: false; readonly reason: 'archive_limit' }
+    | { readonly ok: false; readonly reason: 'archive_limit' | 'archive_io_uncertain' }
   >;
 }
 
@@ -126,6 +127,19 @@ export class ArchiveLimitError extends AgentCodeError {
   }
 }
 
+async function commitArchiveRecord(
+  append: (record: SkillRunArchiveRecord) => Promise<SkillRunAppendResult>,
+  record: SkillRunArchiveRecord,
+): Promise<Extract<SkillRunAppendResult, { readonly status: 'committed' }>> {
+  let result = await append(record);
+  if (result.status === 'not_committed') result = await append(record);
+  if (result.status === 'uncertain') throw new ArchiveIoUncertainError();
+  if (result.status === 'not_committed') {
+    throw new Error('Child Skill archive record was not committed after retry.');
+  }
+  return result;
+}
+
 export class SkillRunController implements SkillRunControllerPort {
   readonly #provider: ChatModelProvider;
   readonly #mainModel: string;
@@ -196,7 +210,7 @@ export class SkillRunController implements SkillRunControllerPort {
     if (interrupted?.started !== undefined) {
       assertInterruptedIdentity(interrupted.started, request);
     }
-    const started = await archive.append(
+    const started = await commitArchiveRecord(archive.append.bind(archive),
       interrupted?.started === undefined
         ? startedRecord
         : {
@@ -208,7 +222,7 @@ export class SkillRunController implements SkillRunControllerPort {
             at: this.#now(),
           },
     );
-    if (started.status !== 'appended') {
+    if (started.outcome !== 'appended') {
       return yield* this.#archiveLimit(request, childArchiveRef, 'Child archive limit reached.');
     }
     yield {
@@ -240,13 +254,13 @@ export class SkillRunController implements SkillRunControllerPort {
       }
       return yield* this.#fail(request, archive, childArchiveRef, history.error.code, history.error.message);
     }
-    const historyArchived = await archive.append({
+    const historyArchived = await commitArchiveRecord(archive.append.bind(archive), {
       type: 'history',
       mode: history.mode,
       messageCount: history.messages.length,
       at: this.#now(),
     });
-    if (historyArchived.status !== 'appended') {
+    if (historyArchived.outcome !== 'appended') {
       return yield* this.#archiveLimit(request, childArchiveRef, 'Child archive limit reached.');
     }
     yield {
@@ -322,9 +336,11 @@ export class SkillRunController implements SkillRunControllerPort {
       return yield* this.#stop(request, archive, childArchiveRef, 'stopped during child run');
     }
     if (loopError !== undefined) {
+      if (loopError.code === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
       return yield* this.#fail(request, archive, childArchiveRef, loopError.code, loopError.message);
     }
-    if (finalText === undefined || archive.state === 'terminal') {
+    if (archive.state === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
+    if (finalText === undefined || archive.state !== 'open') {
       return yield* this.#archiveLimit(request, childArchiveRef, 'Child archive limit reached.');
     }
 
@@ -353,8 +369,8 @@ export class SkillRunController implements SkillRunControllerPort {
       fallback: summarized.fallback,
       createdAt: this.#now(),
     };
-    const terminal = await archive.finish({ ...activity, type: 'completed' });
-    if (terminal.status !== 'appended') {
+    const terminal = await commitArchiveRecord(archive.finish.bind(archive), { ...activity, type: 'completed' });
+    if (terminal.outcome !== 'appended') {
       return yield* this.#archiveLimit(request, childArchiveRef, 'Child archive terminal could not be written.');
     }
     yield {
@@ -394,8 +410,8 @@ export class SkillRunController implements SkillRunControllerPort {
       reason: message,
       createdAt: this.#now(),
     };
-    const terminal = await archive.finish({ ...activity, type: 'failed', code });
-    if (terminal.status !== 'appended') {
+    const terminal = await commitArchiveRecord(archive.finish.bind(archive), { ...activity, type: 'failed', code });
+    if (terminal.outcome !== 'appended') {
       return yield* this.#archiveLimit(request, childArchiveRef, 'Child archive failure terminal could not be written.');
     }
     yield { type: 'skill.run.failed', skillRunId: request.skillRunId, name: request.definition.name, code, message };
@@ -419,8 +435,8 @@ export class SkillRunController implements SkillRunControllerPort {
       reason,
       createdAt: this.#now(),
     };
-    const terminal = await archive.finish({ ...activity, type: 'stopped' });
-    if (terminal.status !== 'appended') {
+    const terminal = await commitArchiveRecord(archive.finish.bind(archive), { ...activity, type: 'stopped' });
+    if (terminal.outcome !== 'appended') {
       return yield* this.#archiveLimit(request, childArchiveRef, 'Child archive stop terminal could not be written.');
     }
     yield { type: 'skill.run.stopped', skillRunId: request.skillRunId, name: request.definition.name, reason };
@@ -509,6 +525,7 @@ class ArchiveAdmissionProvider implements ChatModelProvider {
       abortController,
     });
     if (!admission.ok) {
+      if (admission.reason === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
       yield { type: 'response.error', error: new ArchiveLimitError().publicError };
       return;
     }
@@ -519,15 +536,15 @@ class ArchiveAdmissionProvider implements ChatModelProvider {
       : AbortSignal.any([request.signal, abortController.signal]);
     try {
       for await (const event of this.base.stream({ ...request, signal })) {
-        const archived = await operation.append(providerEventRecord(event));
-        if (archived.status !== 'appended') {
+        const archived = await commitArchiveRecord(operation.append.bind(operation), providerEventRecord(event));
+        if (archived.outcome !== 'appended') {
           yield { type: 'response.error', error: new ArchiveLimitError().publicError };
           return;
         }
         yield event;
       }
     } finally {
-      operation.finish();
+      await finishArchiveOperation(operation, this.archive);
     }
   }
 }
@@ -575,23 +592,39 @@ function wrapTool(
     execute: async (input: unknown, context: ToolExecutionContext): Promise<ToolExecutionResult> => {
       assertCanExecute?.();
       const admission = await archive.admitOperation({ operationId: `tool-${definition.name}-${Date.now()}` });
-      if (!admission.ok) throw new ArchiveLimitError();
+      if (!admission.ok) {
+        if (admission.reason === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
+        throw new ArchiveLimitError();
+      }
       try {
         assertCanExecute?.();
         const result = await definition.execute(input, context);
-        const archived = await admission.operation.append({
+        const archived = await commitArchiveRecord(admission.operation.append.bind(admission.operation), {
           type: 'tool.operation.completed',
           toolName: definition.name,
           ok: result.ok,
           ...(!result.ok ? { errorCode: result.error.code } : {}),
         });
-        if (archived.status !== 'appended') throw new ArchiveLimitError();
+        if (archived.outcome !== 'appended') throw new ArchiveLimitError();
         return result;
       } finally {
-        admission.operation.finish();
+        await finishArchiveOperation(admission.operation, archive);
       }
     },
   };
+}
+
+async function finishArchiveOperation(
+  operation: SkillRunArchiveOperationPort,
+  archive: SkillRunArchivePort,
+): Promise<void> {
+  try {
+    await operation.finish();
+  } catch (error) {
+    if (archive.state === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
+    throw error;
+  }
+  if (archive.state === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
 }
 
 function createChildControlPort(request: SkillRunControllerRequest) {

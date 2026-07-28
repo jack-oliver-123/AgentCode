@@ -138,7 +138,9 @@ export async function loadSession(filePath: string, cwd = inferSessionRoot(fileP
   const messages = valid
     .map((record) => toSessionMessage(record.archived))
     .filter((message): message is SessionChatMessage => message !== undefined);
-  const activities = records.activities.map((record) => structuredClone(record.activity));
+  const activities = projectInterruptedSkillRuns(
+    records.activities.map((record) => structuredClone(record.activity)),
+  );
   const sessionId = basename(filePath, '.jsonl');
   const source: RestoredSessionSource = {
     sessionId,
@@ -188,6 +190,30 @@ function parseRecords(buffer: Buffer): ParsedArchive {
     activities,
     ...(completeLength < buffer.length ? { framingRepairOffset: completeLength } : {}),
   };
+}
+
+function projectInterruptedSkillRuns(activities: readonly SessionArchiveActivity[]): SessionArchiveActivity[] {
+  const terminalRunIds = new Set(
+    activities.flatMap((activity) =>
+      activity.type === 'skill.run.completed' ||
+      activity.type === 'skill.run.failed' ||
+      activity.type === 'skill.run.stopped'
+        ? [activity.skillRunId]
+        : [],
+    ),
+  );
+  const output: SessionArchiveActivity[] = [];
+  for (const activity of activities) {
+    output.push(activity);
+    if (activity.type !== 'skill.run.started' || terminalRunIds.has(activity.skillRunId)) continue;
+    output.push({
+      ...activity,
+      type: 'skill.run.interrupted',
+      recordId: `${activity.recordId}-interrupted`,
+      reason: 'Parent session ended before the isolated Skill terminal was committed.',
+    });
+  }
+  return output;
 }
 
 function appendEnvelopeRecords(

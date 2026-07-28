@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import type { FileHandle } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { constants, type Stats } from 'node:fs';
+import { type FileHandle, link, lstat, open, rename, rm } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import type { ChatMessage as ProviderChatMessage } from '../providers/types.js';
 import { AgentCodeError } from '../shared/errors.js';
@@ -9,6 +10,7 @@ import {
   type FileFingerprint,
   fingerprintsMatch,
   openSafeFileForUpdate,
+  toFileFingerprint,
 } from '../shared/safeFs.js';
 import {
   archiveSessionActivity,
@@ -33,6 +35,7 @@ export type {
 const FILE_MODE = 0o600;
 const MAX_SESSION_BYTES = 32 * 1024 * 1024;
 const SESSION_ID_PATTERN = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
+const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 
 export type ArchiveCommitStatus = 'committed' | 'not_committed' | 'uncertain';
 export type SessionArchiveState = 'ready' | 'archive_io_uncertain';
@@ -76,6 +79,9 @@ export interface SessionArchiveOptions {
   randomHex?: () => string;
   /** Injectable held-handle operations for crash-boundary tests. */
   io?: Partial<SessionArchiveFileIo>;
+  beforeArchiveRepairCommit?: () => void | Promise<void>;
+  afterArchiveRepairInstall?: (input: { readonly displacedPath: string }) => void | Promise<void>;
+  syncArchiveDirectory?: (directory: string) => Promise<void>;
 }
 
 export interface SessionArchivePort {
@@ -114,6 +120,11 @@ interface StrictRecord {
   readonly serialized: string;
 }
 
+interface OpenedSessionArchive {
+  handle: FileHandle;
+  fingerprint: FileFingerprint;
+}
+
 type IdentityInspection = 'absent' | 'match' | 'conflict';
 
 export class SessionArchive implements StrictSessionArchivePort {
@@ -125,11 +136,16 @@ export class SessionArchive implements StrictSessionArchivePort {
   private readonly now: () => number;
   private readonly createUiId: (author: 'user' | 'agent') => string;
   private readonly io: SessionArchiveFileIo;
+  private readonly beforeArchiveRepairCommit: SessionArchiveOptions['beforeArchiveRepairCommit'];
+  private readonly afterArchiveRepairInstall: SessionArchiveOptions['afterArchiveRepairInstall'];
+  private readonly syncArchiveDirectory: (directory: string) => Promise<void>;
   private repairOffset: number | undefined;
   private expectedFile: FileFingerprint | undefined;
   private pending: Promise<void> = Promise.resolve();
   private currentState: SessionArchiveState = 'ready';
   private unresolvedRecord: StrictRecord | undefined;
+  private repairMarkerOwned = false;
+  private repairCleanupUncertain = false;
 
   constructor(options: SessionArchiveOptions) {
     this.sessionsDir = resolve(options.sessionsDir);
@@ -137,6 +153,9 @@ export class SessionArchive implements StrictSessionArchivePort {
     this.now = options.now ?? Date.now;
     this.createUiId = options.createUiId ?? ((author) => createId(author === 'user' ? 'user' : 'assistant'));
     this.io = createFileIo(options.io);
+    this.beforeArchiveRepairCommit = options.beforeArchiveRepairCommit;
+    this.afterArchiveRepairInstall = options.afterArchiveRepairInstall;
+    this.syncArchiveDirectory = options.syncArchiveDirectory ?? syncSessionDirectory;
 
     const sessionId =
       options.resume?.sessionId ?? createSessionId(this.now(), options.randomHex?.() ?? randomBytes(2).toString('hex'));
@@ -233,35 +252,34 @@ export class SessionArchive implements StrictSessionArchivePort {
   }
 
   private async appendStrictRecord(record: StrictRecord): Promise<ArchiveCommitResult> {
-    let handle: FileHandle | undefined;
+    let opened: OpenedSessionArchive | undefined;
     let reconciledAfterFailure = false;
     let result: ArchiveCommitResult;
     try {
-      const opened = await this.openArchive();
-      handle = opened.handle;
+      opened = await this.openArchive();
       try {
-        const complete = await this.prepareOpenedArchive(handle, opened.fingerprint);
+        const complete = await this.prepareOpenedArchive(opened);
         const inspection = inspectIdentity(complete, record);
         if (inspection === 'conflict') {
           this.markUncertain(record);
           result = { status: 'uncertain' };
         } else if (inspection === 'match') {
-          await this.io.sync(handle);
+          await this.io.sync(opened.handle);
           result = { status: 'committed' };
         } else {
           const body = Buffer.from(`${record.serialized}\n`, 'utf8');
           if (complete.length + body.length > MAX_SESSION_BYTES) {
             throw new RangeError(`Session archive exceeds ${MAX_SESSION_BYTES} bytes.`);
           }
-          await writeAtEnd(this.io, handle, body, complete.length);
-          await this.io.sync(handle);
-          if (process.platform !== 'win32') await this.io.chmod(handle, FILE_MODE);
+          await writeAtEnd(this.io, opened.handle, body, complete.length);
+          await this.io.sync(opened.handle);
+          if (process.platform !== 'win32') await this.io.chmod(opened.handle, FILE_MODE);
           result = { status: 'committed' };
         }
       } catch {
         reconciledAfterFailure = true;
         this.markUncertain(record);
-        result = await this.reconcileHeldRecord(handle, opened.fingerprint, record);
+        result = await this.reconcileHeldRecord(opened, record);
       }
     } catch {
       this.markUncertain(record);
@@ -269,10 +287,10 @@ export class SessionArchive implements StrictSessionArchivePort {
     }
 
     try {
-      await this.io.close(handle);
-      handle = undefined;
+      await this.io.close(opened.handle);
+      opened = undefined;
     } catch {
-      if (handle !== undefined) await this.io.close(handle).catch(() => undefined);
+      if (opened !== undefined) await this.io.close(opened.handle).catch(() => undefined);
       this.markUncertain(record);
       return this.reconcileRecord(record);
     }
@@ -285,15 +303,14 @@ export class SessionArchive implements StrictSessionArchivePort {
   }
 
   private async reconcileHeldRecord(
-    handle: FileHandle,
-    fingerprint: FileFingerprint,
+    opened: OpenedSessionArchive,
     record: StrictRecord,
   ): Promise<ArchiveCommitResult> {
     try {
-      const complete = await this.prepareOpenedArchive(handle, fingerprint);
+      const complete = await this.prepareOpenedArchive(opened);
       const inspection = inspectIdentity(complete, record);
       if (inspection === 'conflict') return { status: 'uncertain' };
-      await this.io.sync(handle);
+      await this.io.sync(opened.handle);
       return { status: inspection === 'match' ? 'committed' : 'not_committed' };
     } catch {
       return { status: 'uncertain' };
@@ -301,13 +318,12 @@ export class SessionArchive implements StrictSessionArchivePort {
   }
 
   private async reconcileRecord(record: StrictRecord): Promise<ArchiveCommitResult> {
-    let handle: FileHandle | undefined;
+    let opened: OpenedSessionArchive | undefined;
     try {
-      const opened = await this.openArchive();
-      handle = opened.handle;
-      const result = await this.reconcileHeldRecord(handle, opened.fingerprint, record);
-      await this.io.close(handle);
-      handle = undefined;
+      opened = await this.openArchive();
+      const result = await this.reconcileHeldRecord(opened, record);
+      await this.io.close(opened.handle);
+      opened = undefined;
       if (result.status === 'uncertain') {
         this.markUncertain(record);
         return result;
@@ -316,7 +332,7 @@ export class SessionArchive implements StrictSessionArchivePort {
       this.unresolvedRecord = undefined;
       return result;
     } catch {
-      if (handle !== undefined) await this.io.close(handle).catch(() => undefined);
+      if (opened !== undefined) await this.io.close(opened.handle).catch(() => undefined);
       this.markUncertain(record);
       return { status: 'uncertain' };
     }
@@ -331,48 +347,166 @@ export class SessionArchive implements StrictSessionArchivePort {
     if (records.length === 0) return;
 
     const opened = await this.openArchive();
-    const { handle } = opened;
     try {
-      const complete = await this.prepareOpenedArchive(handle, opened.fingerprint);
+      const complete = await this.prepareOpenedArchive(opened);
       const body = Buffer.from(`${records.map((record) => JSON.stringify(record)).join('\n')}\n`, 'utf8');
       if (complete.length + body.length > MAX_SESSION_BYTES) {
         throw new RangeError(`Session archive exceeds ${MAX_SESSION_BYTES} bytes.`);
       }
-      await writeAtEnd(this.io, handle, body, complete.length);
-      await this.io.sync(handle);
-      if (process.platform !== 'win32') await this.io.chmod(handle, FILE_MODE);
+      await writeAtEnd(this.io, opened.handle, body, complete.length);
+      await this.io.sync(opened.handle);
+      if (process.platform !== 'win32') await this.io.chmod(opened.handle, FILE_MODE);
     } finally {
-      await this.io.close(handle);
+      await this.io.close(opened.handle);
     }
   }
 
-  private openArchive() {
-    return openSafeFileForUpdate(this.storageRoot, this.filePath, FILE_MODE, false);
+  private async openArchive(): Promise<OpenedSessionArchive> {
+    try {
+      if (this.repairCleanupUncertain) {
+        throw new Error('Session archive repair marker cleanup is uncertain.');
+      }
+      if (this.repairMarkerOwned) {
+        try {
+          await lstat(this.filePath);
+        } catch (error) {
+          if (isNodeError(error) && error.code === 'ENOENT') {
+            throw new Error('Session archive target is absent during unresolved repair.');
+          }
+          throw error;
+        }
+      } else {
+        await assertNoSessionRepairMarker(this.filePath);
+      }
+      const opened = await openSafeFileForUpdate(this.storageRoot, this.filePath, FILE_MODE, false);
+      return { handle: opened.handle, fingerprint: opened.fingerprint };
+    } catch (error) {
+      this.currentState = 'archive_io_uncertain';
+      throw error;
+    }
   }
 
-  private async prepareOpenedArchive(handle: FileHandle, fingerprint: FileFingerprint): Promise<Buffer> {
+  private async prepareOpenedArchive(opened: OpenedSessionArchive): Promise<Buffer> {
+    const current = await readArchive(this.io, opened.handle);
+    opened.fingerprint = toFileFingerprint(await opened.handle.stat());
+    let repairOffset: number | undefined;
     if (this.repairOffset !== undefined) {
       if (
         this.expectedFile === undefined ||
-        !fingerprintsMatch(this.expectedFile, fingerprint) ||
-        this.repairOffset > fingerprint.size
+        !fingerprintsMatch(this.expectedFile, opened.fingerprint) ||
+        this.repairOffset > opened.fingerprint.size
       ) {
         throw new Error('Session archive changed after restore; refusing to apply a stale repair offset.');
       }
-      await this.io.truncate(handle, this.repairOffset);
-      await this.io.sync(handle);
-      this.repairOffset = undefined;
-      this.expectedFile = undefined;
+      repairOffset = this.repairOffset;
+    } else {
+      const completeLength = lastCompleteLineOffset(current);
+      if (completeLength < current.length) repairOffset = completeLength;
     }
 
-    const current = await readArchive(this.io, handle);
-    const completeLength = lastCompleteLineOffset(current);
-    if (completeLength < current.length) {
-      await this.io.truncate(handle, completeLength);
-      await this.io.sync(handle);
-      return current.subarray(0, completeLength);
+    if (repairOffset !== undefined && repairOffset < current.length) {
+      const repaired = current.subarray(0, repairOffset);
+      await this.replaceTornArchive(opened, current, repaired);
+      this.repairOffset = undefined;
+      this.expectedFile = undefined;
+      return repaired;
     }
+    this.repairOffset = undefined;
+    this.expectedFile = undefined;
     return current;
+  }
+
+  private async replaceTornArchive(
+    opened: OpenedSessionArchive,
+    current: Buffer,
+    repaired: Buffer,
+  ): Promise<void> {
+    const directory = dirname(this.filePath);
+    const stem = basename(this.filePath);
+    const suffix = randomBytes(8).toString('hex');
+    const tempPath = join(directory, `.${stem}.${suffix}.repair`);
+    const displacedPath = join(directory, `.${stem}.${suffix}.torn`);
+    let tempHandle: FileHandle | undefined;
+    let installed: Stats | undefined;
+    let installationCommitted = false;
+    await this.ensureRepairMarker();
+    try {
+      tempHandle = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW, FILE_MODE);
+      await tempHandle.writeFile(current);
+      await this.io.truncate(tempHandle, repaired.length);
+      await this.io.sync(tempHandle);
+      if (process.platform !== 'win32') await this.io.chmod(tempHandle, FILE_MODE);
+      await this.io.close(tempHandle);
+      tempHandle = undefined;
+
+      await this.beforeArchiveRepairCommit?.();
+      const displacedFingerprint = opened.fingerprint;
+      await this.io.close(opened.handle);
+      await rename(this.filePath, displacedPath);
+      await assertStableSessionFile(this.io, displacedPath, displacedFingerprint, current);
+
+      await link(tempPath, this.filePath);
+      await rm(tempPath, { force: true });
+      installed = await lstat(this.filePath);
+      assertRegularSingleLink(installed);
+      const next = await this.openArchive();
+      opened.handle = next.handle;
+      opened.fingerprint = next.fingerprint;
+      const installedContent = await readArchive(this.io, opened.handle);
+      opened.fingerprint = toFileFingerprint(await opened.handle.stat());
+      if (!installedContent.equals(repaired)) {
+        throw new Error('Repaired session archive content changed during installation.');
+      }
+      await this.afterArchiveRepairInstall?.({ displacedPath });
+      await assertStableSessionFile(this.io, displacedPath, displacedFingerprint, current);
+      await this.syncArchiveDirectory(directory);
+      installationCommitted = true;
+      await rm(sessionRepairMarkerPath(this.filePath));
+      await this.syncArchiveDirectory(directory);
+      this.repairMarkerOwned = false;
+    } catch (error) {
+      if (installationCommitted) this.repairCleanupUncertain = true;
+      if (installed !== undefined) {
+        await this.io.close(opened.handle).catch(() => undefined);
+        if (!installationCommitted) {
+          try {
+            const target = await lstat(this.filePath);
+            if (fingerprintsMatch(toFileFingerprint(installed), toFileFingerprint(target))) {
+              await rename(this.filePath, join(directory, `.${stem}.${randomBytes(8).toString('hex')}.repair-failed`));
+            }
+          } catch {
+            // Preserve every ambiguous target while the repair marker keeps future opens fail closed.
+          }
+        }
+      }
+      await this.ensureRepairMarker().catch(() => undefined);
+      await this.syncArchiveDirectory(directory).catch(() => undefined);
+      throw error;
+    } finally {
+      await tempHandle?.close().catch(() => undefined);
+      await rm(tempPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  private async ensureRepairMarker(): Promise<void> {
+    const markerPath = sessionRepairMarkerPath(this.filePath);
+    if (this.repairMarkerOwned) {
+      try {
+        await lstat(markerPath);
+        return;
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== 'ENOENT') throw error;
+      }
+    }
+    const marker = await open(markerPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW, FILE_MODE);
+    try {
+      await marker.writeFile('session archive repair requires reconciliation\n', 'utf8');
+      await marker.sync();
+    } finally {
+      await marker.close();
+    }
+    this.repairMarkerOwned = true;
+    await this.syncArchiveDirectory(dirname(this.filePath));
   }
 
   private archiveMessage(message: ProviderChatMessage): ArchivedSessionMessage {
@@ -409,17 +543,78 @@ function isSkillActivity(activity: SessionArchiveActivity): activity is SkillSes
   return activity.type.startsWith('skill.');
 }
 
+function sessionRepairMarkerPath(filePath: string): string {
+  return `${filePath}.repair-uncertain`;
+}
+
+async function assertNoSessionRepairMarker(filePath: string): Promise<void> {
+  try {
+    await lstat(sessionRepairMarkerPath(filePath));
+  } catch (error) {
+    if (isNodeError(error) && error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new Error('Session archive has an unresolved torn-tail repair.');
+}
+
+async function assertStableSessionFile(
+  io: SessionArchiveFileIo,
+  filePath: string,
+  expected: FileFingerprint,
+  expectedContent: Buffer,
+): Promise<void> {
+  const info = await lstat(filePath);
+  assertRegularSingleLink(info);
+  if (!fingerprintsMatch(expected, toFileFingerprint(info)) || info.size !== expectedContent.length) {
+    throw new Error('Session archive changed before torn-tail repair commit.');
+  }
+  const handle = await open(filePath, constants.O_RDONLY | NO_FOLLOW);
+  try {
+    const content = await readArchive(io, handle);
+    if (!content.equals(expectedContent)) {
+      throw new Error('Session archive changed during torn-tail repair commit.');
+    }
+  } finally {
+    await io.close(handle);
+  }
+}
+
+function assertRegularSingleLink(info: Stats): void {
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) {
+    throw new Error('Session archive repair target must be a regular single-link file.');
+  }
+}
+
+async function syncSessionDirectory(directory: string): Promise<void> {
+  if (process.platform === 'win32') return;
+  const handle = await open(directory, constants.O_RDONLY);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+function isNodeError(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && 'code' in error;
+}
+
 async function readArchive(io: SessionArchiveFileIo, handle: FileHandle): Promise<Buffer> {
-  const stats = await handle.stat();
-  if (stats.size > MAX_SESSION_BYTES) {
+  const before = await handle.stat();
+  assertRegularSingleLink(before);
+  if (before.size > MAX_SESSION_BYTES) {
     throw new RangeError(`Session archive exceeds ${MAX_SESSION_BYTES} bytes.`);
   }
-  const buffer = Buffer.alloc(stats.size);
+  const buffer = Buffer.alloc(before.size);
   let offset = 0;
   while (offset < buffer.length) {
     const result = await io.read(handle, buffer, offset, buffer.length - offset, offset);
     if (result.bytesRead === 0) throw new Error('Session archive read made no progress.');
     offset += result.bytesRead;
+  }
+  const after = await handle.stat();
+  if (!fingerprintsMatch(toFileFingerprint(before), toFileFingerprint(after)) || offset !== buffer.length) {
+    throw new Error('Session archive changed while it was read.');
   }
   return buffer;
 }

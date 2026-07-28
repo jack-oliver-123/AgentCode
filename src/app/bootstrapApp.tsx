@@ -800,7 +800,9 @@ export async function bootstrapApp(
 }
 
 function withWatcherState(snapshot: SkillCatalogSnapshot, watcher: SkillWatcherState): SkillCatalogSnapshot {
-  const watchState = watcher.status === 'ready' ? 'ready' : 'degraded';
+  const watchState = watcher.status === 'ready' || watcher.status === 'reloading'
+    ? watcher.status
+    : 'degraded';
   const blockedNames = new Set(watcher.blockedBundledSkillNames);
   const retainedDefinitions = [...snapshot.effectiveByName].filter(
     ([, definition]) =>

@@ -6,6 +6,7 @@ const CHUNK_DELAY_MS = Number.parseInt(process.env['AGENTCODE_MOCK_SSE_DELAY_MS'
 const URL_FILE = process.env['AGENTCODE_MOCK_SSE_URL_FILE'];
 const REQUEST_LOG_FILE = process.env['AGENTCODE_MOCK_SSE_REQUEST_LOG'];
 const PIN_UPDATE_GATE_FILE = process.env['AGENTCODE_MOCK_SSE_PIN_UPDATE_GATE_FILE'];
+const CHILD_STEER_GATE_FILE = process.env['AGENTCODE_MOCK_SSE_CHILD_STEER_GATE_FILE'];
 const TRACE_REQUESTS = process.env['AGENTCODE_MOCK_SSE_TRACE'] === '1';
 const RUNTIME_QUEUE_HOLD_MS = 30_000;
 const RUNTIME_QUEUE_PROMPT = 'runtime e2e task';
@@ -311,6 +312,9 @@ function selectOpenAIToolCall(rawBody: string): OpenAIToolCallSpec | undefined {
       leadingContent: TASK18_CHILD_TRANSIENT,
       leadingDelayMs: binding.arguments.includes('stop-child') ? 30_000 : CHUNK_DELAY_MS,
       argumentDelayMs: 0,
+      ...(binding.arguments.includes('first-child') && CHILD_STEER_GATE_FILE !== undefined
+        ? { argumentGateFile: CHILD_STEER_GATE_FILE }
+        : {}),
     };
   }
 

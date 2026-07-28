@@ -60,6 +60,12 @@ export type SkillSessionArchiveActivity =
       childArchiveRef: string;
     })
   | (SkillActivityBase & {
+      type: 'skill.run.interrupted';
+      skillRunId: string;
+      childArchiveRef: string;
+      reason: string;
+    })
+  | (SkillActivityBase & {
       type: 'skill.run.completed';
       skillRunId: string;
       childArchiveRef: string;
@@ -453,6 +459,12 @@ function parseSkillActivityPayload(value: unknown): SkillSessionArchiveActivity 
     case 'skill.run.started': {
       const run = parseSkillRunFields(value);
       return run === undefined ? undefined : { type: 'skill.run.started', ...base, ...run };
+    }
+    case 'skill.run.interrupted': {
+      const run = parseSkillRunFields(value);
+      return run === undefined || !isNonEmptyString(value['reason'])
+        ? undefined
+        : { type: 'skill.run.interrupted', ...base, ...run, reason: value['reason'] };
     }
     case 'skill.run.completed': {
       const run = parseSkillRunFields(value);

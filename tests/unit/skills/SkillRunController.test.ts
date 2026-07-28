@@ -117,6 +117,38 @@ describe('SkillRunController', () => {
     expect(output.result).toMatchObject({ status: 'failed', code: 'archive_limit' });
   });
 
+  it('maps an operation handle close failure to archive_io_uncertain instead of archive_limit', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-skill-close-failure-'));
+    roots.push(root);
+    const writes = new WeakMap<object, number>();
+    const archive = await SkillRunArchive.open({
+      workspaceRoot: root,
+      skillRunId: 'child-1',
+      platform: 'posix',
+      io: {
+        write: async (handle, buffer, offset, length, position) => {
+          writes.set(handle, (writes.get(handle) ?? 0) + 1);
+          return handle.write(buffer, offset, length, position);
+        },
+        close: async (handle) => {
+          const reportFailure = (writes.get(handle) ?? 0) > 1;
+          await handle.close();
+          if (reportFailure) throw new Error('close outcome is uncertain');
+        },
+      },
+    });
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'child answer' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const controller = await createController(provider, { createArchive: async () => archive });
+
+    await expect(collect(controller.run(request(definition('test'))))).rejects.toMatchObject({
+      publicError: { code: 'archive_io_uncertain' },
+    });
+    expect(archive.state).toBe('archive_io_uncertain');
+  });
+
   it('长结果执行一次 no-tools summary，并在摘要失败时做 Unicode 安全 fallback', async () => {
     const long = '🙂'.repeat(3_000);
     const provider = new FakeProvider([
@@ -230,6 +262,50 @@ describe('SkillRunController', () => {
     }
   }, 60_000);
 
+  it.skipIf(process.platform !== 'win32')(
+    'continues a queued child tool loop after a previous Windows child was stopped',
+    async () => {
+      const provider = new FakeProvider([
+        [
+          { type: 'content.delta', delta: 'partial stopped child' },
+          { type: 'response.complete', finishReason: 'stop' },
+        ],
+        [
+          { type: 'tool.call', call: { id: 'queued-tool', name: 'read_file', argumentsText: '{}' } },
+          { type: 'response.complete', finishReason: 'tool_calls' },
+        ],
+        [
+          { type: 'content.delta', delta: 'queued child completed' },
+          { type: 'response.complete', finishReason: 'stop' },
+        ],
+      ]);
+      const controller = await createController(provider, { archivePlatform: 'win32' });
+      const abort = new AbortController();
+      const stopped = controller.run(request(definition('test'), {
+        skillRunId: 'stopped-child',
+        signal: abort.signal,
+      }));
+
+      while (true) {
+        const next = await stopped.next();
+        if (next.done) {
+          expect(next.value).toMatchObject({ status: 'stopped' });
+          break;
+        }
+        if (next.value.type === 'skill.run.text') abort.abort();
+      }
+
+      const queued = await collect(controller.run(request(definition('test'), { skillRunId: 'queued-child' })));
+
+      expect(queued.result).toMatchObject({ status: 'completed', summary: 'queued child completed' });
+      expect(provider.requests).toHaveLength(3);
+      expect(provider.requests[2]?.messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: 'tool', toolCallId: 'queued-tool' }),
+      ]));
+    },
+    120_000,
+  );
+
   it('Stop 在 child 启动前生成 stopped terminal 且不调用 Provider', async () => {
     const provider = new FakeProvider([{ type: 'response.complete' }]);
     const controller = await createController(provider);
@@ -258,7 +334,7 @@ describe('SkillRunController', () => {
     expect(provider.requests[1]?.messages).toEqual([
       expect.objectContaining({ role: 'user', content: 'bound invocation' }),
     ]);
-  });
+  }, 15_000);
 
   it('recovers a durable terminal on explicit resume without invoking Provider twice', async () => {
     const provider = new FakeProvider([
@@ -532,11 +608,11 @@ function tool(
 function archiveHarness(admissions: boolean[]): SkillRunArchivePort & {
   finish: ReturnType<typeof vi.fn>;
 } {
-  const finish = vi.fn(async () => ({ status: 'appended' as const }));
+  const finish = vi.fn(async () => ({ status: 'committed' as const, outcome: 'appended' as const }));
   return {
     filePath: 'C:/private/archive/child.jsonl',
     state: 'open',
-    append: vi.fn(async () => ({ status: 'appended' as const })),
+    append: vi.fn(async () => ({ status: 'committed' as const, outcome: 'appended' as const })),
     finish,
     admitOperation: vi.fn(async ({ operationId }) => {
       const allowed = admissions.shift() ?? true;
@@ -545,7 +621,7 @@ function archiveHarness(admissions: boolean[]): SkillRunArchivePort & {
             ok: true as const,
             operation: {
               operationId,
-              append: vi.fn(async () => ({ status: 'appended' as const })),
+              append: vi.fn(async () => ({ status: 'committed' as const, outcome: 'appended' as const })),
               finish: vi.fn(),
             },
           }

@@ -15,7 +15,7 @@ export interface SkillWatchBackend {
   watch(path: string, onChange: () => void, onError: (error: Error) => void): SkillWatchHandle;
 }
 
-export type SkillWatcherStatus = 'ready' | 'degraded' | 'disposed';
+export type SkillWatcherStatus = 'ready' | 'reloading' | 'degraded' | 'disposed';
 export type SkillWatcherTrigger = 'event' | 'poll' | 'manual';
 
 export interface SkillWatcherState {
@@ -56,6 +56,9 @@ interface DirectoryEnumeration {
   readonly traversalLimited: boolean;
   readonly handleLimited: boolean;
 }
+
+const MAX_RELOAD_STABILIZATION_ATTEMPTS = 3;
+const RELOAD_PROGRESS_THRESHOLD_MS = 350;
 
 const NODE_WATCH_BACKEND: SkillWatchBackend = Object.freeze({
   watch(path: string, onChange: () => void, onError: (error: Error) => void): SkillWatchHandle {
@@ -152,7 +155,7 @@ export class SkillWatcher {
     return this.#disposePromise;
   }
 
-  private scheduleReload(trigger: Exclude<SkillWatcherTrigger, 'manual'>): void {
+  private scheduleReload(trigger: 'event'): void {
     if (this.#disposed) return;
     if (this.#debounceTimer !== undefined) clearTimeout(this.#debounceTimer);
     this.#debounceTimer = setTimeout(() => {
@@ -161,21 +164,50 @@ export class SkillWatcher {
     }, this.#debounceMs);
   }
 
-  private enqueueReload(trigger: SkillWatcherTrigger): Promise<void> {
+  private enqueueReload(
+    trigger: SkillWatcherTrigger,
+    initialPreReloadFingerprint?: ReadonlyMap<string, string>,
+  ): Promise<void> {
     if (this.#disposed) return Promise.resolve();
     const operation = this.#reloadChain.then(async () => {
       if (this.#disposed) return;
       this.#activeReloads++;
       this.#maxConcurrentReloads = Math.max(this.#maxConcurrentReloads, this.#activeReloads);
+      this.#status = 'reloading';
+      const progressTimer = setTimeout(() => {
+        if (this.#disposed || this.#status !== 'reloading') return;
+        try {
+          this.#onPublished?.(this.#catalog.snapshot, this.state);
+        } catch {
+          // Runtime state publication must not interrupt the catalog reload.
+        }
+      }, RELOAD_PROGRESS_THRESHOLD_MS);
+      progressTimer.unref?.();
       try {
-        await this.#catalog.reload();
-        if (this.#disposed) return;
+        let lastPreReloadFingerprint: ReadonlyMap<string, string> | undefined;
+        let stable = false;
+        for (let attempt = 0; attempt < MAX_RELOAD_STABILIZATION_ATTEMPTS; attempt++) {
+          lastPreReloadFingerprint = attempt === 0 && initialPreReloadFingerprint !== undefined
+            ? initialPreReloadFingerprint
+            : await fingerprintTargets(this.#pollingTargets);
+          await this.#catalog.reload();
+          if (this.#disposed) return;
+          await this.rebuildWatchPlan();
+          if (this.#disposed) return;
+          if (
+            fingerprintsEqual(lastPreReloadFingerprint, this.#fingerprints)
+          ) {
+            stable = true;
+            break;
+          }
+        }
+        if (!stable && lastPreReloadFingerprint !== undefined) {
+          this.#fingerprints = new Map(lastPreReloadFingerprint);
+        }
         this.#blockAllBundledSkills = false;
         this.#blockedBundledSkillNames.clear();
         this.#reloadCount++;
         this.#lastTrigger = trigger;
-        await this.rebuildWatchPlan();
-        if (this.#disposed) return;
         this.#onPublished?.(this.#catalog.snapshot, this.state);
       } catch (error) {
         if (error instanceof SkillCatalogStartupError) {
@@ -191,6 +223,7 @@ export class SkillWatcher {
           this.markDegraded('Skill catalog reload failed.');
         }
       } finally {
+        clearTimeout(progressTimer);
         this.#activeReloads--;
       }
     });
@@ -204,7 +237,7 @@ export class SkillWatcher {
     if (this.#disposed) return;
     if (!fingerprintsEqual(this.#fingerprints, next)) {
       this.#fingerprints = next;
-      this.scheduleReload('poll');
+      await this.enqueueReload('poll', next);
     }
   }
 
@@ -297,17 +330,15 @@ async function buildWatchPlan(
     rootTargets.push({ path: await nearestExistingDirectory(root), kind: 'root' });
   }
   const allCandidatePaths = deduplicatePaths(candidateDirectories.map((path) => resolve(path))).sort(comparePaths);
-  const candidateCap = roots.length * SKILL_LIMITS.maxCandidatesPerRoot;
-  const boundedCandidatePaths = allCandidatePaths.slice(0, candidateCap);
-  const candidateTargets = boundedCandidatePaths.map((path) => ({ path, kind: 'candidate' as const }));
+  const candidateTargets = allCandidatePaths.map((path) => ({ path, kind: 'candidate' as const }));
   const pollingTargets = deduplicateFingerprintTargets([...rootTargets, ...candidateTargets]);
 
   const handleCap = Math.max(0, Math.floor(maxHandles));
   const rootWatchPaths = deduplicatePaths(rootTargets.map((target) => target.path)).sort(comparePaths);
   const watchPaths = rootWatchPaths.slice(0, handleCap);
   let exceedsHandleCap = rootWatchPaths.length > handleCap;
-  let traversalLimited = allCandidatePaths.length > boundedCandidatePaths.length;
-  for (const candidate of boundedCandidatePaths) {
+  let traversalLimited = false;
+  for (const candidate of allCandidatePaths) {
     const remainingHandles = handleCap - watchPaths.length;
     if (remainingHandles <= 0) {
       exceedsHandleCap = true;

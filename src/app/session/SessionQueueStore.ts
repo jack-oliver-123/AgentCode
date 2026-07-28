@@ -21,6 +21,7 @@ import type { AgentMode } from '../runtime/types.js';
 const QUEUE_FILE_MODE = 0o600;
 const QUEUE_DIRECTORY_MODE = 0o700;
 const MAX_QUEUE_BYTES = 4 * 1024 * 1024;
+const MAX_MUTATION_HISTORY_ENTRIES = 32;
 const GENERATION_WIDTH = 20;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/u;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
@@ -578,7 +579,7 @@ export class SessionQueueStore {
         ) {
           throw new Error(`Queue mutation identity conflict: ${mutationId}`);
         }
-        return mutationResultFromHistory(committed, (item) => this.publicItem(item));
+        return mutationResultFromHistory(committed, this.logicalState.items, (item) => this.publicItem(item));
       }
       this.attemptedMutationIntents.set(mutationId, { operation, intentHash });
 
@@ -590,12 +591,7 @@ export class SessionQueueStore {
         operation,
         intentHash,
         resultGeneration: generation,
-        ...(resultItem === undefined
-          ? {}
-          : {
-              queueItemId: resultItem.queueItemId,
-              resultItem,
-            }),
+        ...(resultItem === undefined ? {} : { queueItemId: resultItem.queueItemId }),
       };
       const transitioned = next.changed ? next.state : this.logicalState;
       const state = createPersistedState({
@@ -603,7 +599,10 @@ export class SessionQueueStore {
         mutationId,
         paused: transitioned.paused,
         items: transitioned.items,
-        mutationHistory: [...this.logicalState.mutationHistory, historyEntry],
+        mutationHistory: compactMutationHistory(
+          [...this.logicalState.mutationHistory, historyEntry],
+          transitioned.items,
+        ),
       });
       const serialized = serializePersistedState(state);
       assertQueueSize(serialized, generationFilePath(this.queueDirectory, generation, mutationId));
@@ -1104,7 +1103,13 @@ function parseMutationHistory(
     }
     const hasQueueItemId = Object.hasOwn(rawEntry, 'queueItemId');
     const hasResultItem = Object.hasOwn(rawEntry, 'resultItem');
-    if (hasQueueItemId !== hasResultItem) return undefined;
+    if (
+      hasQueueItemId &&
+      (typeof rawEntry['queueItemId'] !== 'string' || !ID_PATTERN.test(rawEntry['queueItemId']))
+    ) {
+      return undefined;
+    }
+    if (hasResultItem && !hasQueueItemId) return undefined;
     const resultItem = hasResultItem ? parsePersistedItem(rawEntry['resultItem']) : undefined;
     if (
       hasResultItem &&
@@ -1121,12 +1126,8 @@ function parseMutationHistory(
       operation: rawEntry['operation'],
       intentHash: rawEntry['intentHash'],
       resultGeneration: rawEntry['resultGeneration'] as number,
-      ...(resultItem === undefined
-        ? {}
-        : {
-            queueItemId: resultItem.queueItemId,
-            resultItem,
-          }),
+      ...(hasQueueItemId ? { queueItemId: rawEntry['queueItemId'] as string } : {}),
+      ...(resultItem === undefined ? {} : { resultItem }),
     };
     mutationIds.add(entry.mutationId);
     previousGeneration = entry.resultGeneration;
@@ -1297,12 +1298,8 @@ function cloneMutationHistoryEntry(
     operation: entry.operation,
     intentHash: entry.intentHash,
     resultGeneration: entry.resultGeneration,
-    ...(entry.resultItem === undefined
-      ? {}
-      : {
-          queueItemId: entry.resultItem.queueItemId,
-          resultItem: clonePersistedItem(entry.resultItem),
-        }),
+    ...(entry.queueItemId === undefined ? {} : { queueItemId: entry.queueItemId }),
+    ...(entry.resultItem === undefined ? {} : { resultItem: clonePersistedItem(entry.resultItem) }),
   };
 }
 
@@ -1331,25 +1328,57 @@ function mergeObservedMutationHistory(
   });
   return {
     ...state,
-    mutationHistory: entries,
+    mutationHistory: compactMutationHistory(entries, state.items),
   };
 }
 
 function mutationResultFromHistory(
   entry: PersistedQueueMutationHistoryEntry,
+  items: readonly PersistedQueueItemV2[],
   toPublicItem: (item: PersistedQueueItemV2) => SessionQueueItem,
 ): QueueMutationResult {
+  const currentItem = entry.queueItemId === undefined
+    ? undefined
+    : items.find((item) => item.queueItemId === entry.queueItemId);
   return {
     mutationId: entry.mutationId,
     status: 'committed',
     generation: entry.resultGeneration,
-    ...(entry.resultItem === undefined
-      ? {}
-      : {
-          queueItemId: entry.resultItem.queueItemId,
-          item: toPublicItem(entry.resultItem),
-        }),
+    ...(entry.queueItemId === undefined ? {} : { queueItemId: entry.queueItemId }),
+    ...(currentItem === undefined ? {} : { item: toPublicItem(currentItem) }),
   };
+}
+
+function compactMutationHistory(
+  entries: readonly PersistedQueueMutationHistoryEntry[],
+  items: readonly PersistedQueueItemV2[],
+): readonly PersistedQueueMutationHistoryEntry[] {
+  const activeIds = new Set(items.map((item) => item.queueItemId));
+  const selected = new Map<string, PersistedQueueMutationHistoryEntry>();
+  const addNewestFirst = (
+    candidates: readonly PersistedQueueMutationHistoryEntry[],
+    limit: number,
+  ): void => {
+    for (let index = candidates.length - 1; index >= 0 && selected.size < limit; index--) {
+      const entry = candidates[index]!;
+      if (!selected.has(entry.mutationId)) selected.set(entry.mutationId, entry);
+    }
+  };
+  addNewestFirst(entries.filter(
+    (entry) => entry.operation === 'add' && entry.queueItemId !== undefined && activeIds.has(entry.queueItemId),
+  ), Number.POSITIVE_INFINITY);
+  const current = entries.at(-1);
+  if (current !== undefined) selected.set(current.mutationId, current);
+  addNewestFirst(entries, Math.max(MAX_MUTATION_HISTORY_ENTRIES, selected.size));
+  return [...selected.values()]
+    .sort((left, right) => left.resultGeneration - right.resultGeneration)
+    .map((entry) => ({
+      mutationId: entry.mutationId,
+      operation: entry.operation,
+      intentHash: entry.intentHash,
+      resultGeneration: entry.resultGeneration,
+      ...(entry.queueItemId === undefined ? {} : { queueItemId: entry.queueItemId }),
+    }));
 }
 
 function mutationIntentHash(

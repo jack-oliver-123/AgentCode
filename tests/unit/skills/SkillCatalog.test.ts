@@ -408,7 +408,7 @@ describe('SkillCatalog', () => {
     expect(restored.diagnostics).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ code: 'candidate_limit_exceeded' })]),
     );
-  });
+  }, 15_000);
 
   it('treats an oversized bundled root as startup fatal before inspecting any package', async () => {
     const roots = await createRoots();

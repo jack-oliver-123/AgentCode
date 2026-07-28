@@ -439,6 +439,92 @@ describe('AppSessionRuntime', () => {
     await harness.workspace.close();
   });
 
+  it('freezes a running queued Skill on child archive uncertainty without applying queue.fail', async () => {
+    const definition = isolatedDefinition('project:test', 'd'.repeat(64));
+    const harness = await createHarness({
+      skillArchiveUncertain: true,
+      resolveQueuedSkill: async () => ({
+        status: 'ready',
+        launch: { kind: 'isolated', invocation: isolatedInvocation(definition), definition },
+      }),
+    });
+    const queue = harness.workspace.getActiveQueue();
+    const fail = vi.spyOn(queue, 'fail');
+    await queue.pause();
+    await harness.sessions.queueAddSkill({
+      kind: 'skill',
+      name: 'test',
+      sourceId: 'project:test',
+      rawArguments: '',
+      argv: [],
+    }, { mutationId: 'uncertain_add', queueItemId: 'uncertain_skill' });
+
+    try {
+      await harness.sessions.queueRun();
+      await waitFor(() => harness.controller.submittedSkills.length === 1);
+      await waitFor(() => !harness.runtime.getSnapshot().queue.draining);
+
+      expect(queue.snapshot()).toMatchObject({
+        paused: true,
+        items: [{ queueItemId: 'uncertain_skill', status: 'running' }],
+      });
+      expect(fail).not.toHaveBeenCalled();
+      await expect(harness.sessions.queueRun()).rejects.toMatchObject({
+        publicError: { code: 'archive_io_uncertain' },
+      });
+      await expect(harness.sessions.submitPrompt('must remain blocked')).resolves.toEqual({
+        accepted: false,
+        reason: 'Session archive is frozen in archive_io_uncertain state.',
+      });
+      await expect(harness.sessions.queueAdd('must not mutate')).resolves.toEqual({
+        accepted: false,
+        reason: 'Session archive is frozen in archive_io_uncertain state.',
+      });
+      const frozenQueue = structuredClone(queue.snapshot());
+      await expect(harness.sessions.queueRemove(1, {
+        expectedVersion: frozenQueue.version,
+        identity: { mutationId: 'uncertain_remove' },
+      })).rejects.toMatchObject({ publicError: { code: 'archive_io_uncertain' } });
+      await expect(harness.sessions.queueClear({
+        expectedVersion: frozenQueue.version,
+        identity: { mutationId: 'uncertain_clear' },
+      })).rejects.toMatchObject({ publicError: { code: 'archive_io_uncertain' } });
+      expect(queue.snapshot()).toEqual(frozenQueue);
+    } finally {
+      await harness.workspace.close();
+    }
+  });
+
+  it('rejects Queue remove and clear when the parent archive is uncertain before touching the Queue store', async () => {
+    const harness = await createHarness();
+    const queue = harness.workspace.getActiveQueue();
+    await queue.pause({ mutationId: 'parent_uncertain_pause' });
+    await queue.add('preserved work', 'default', {
+      mutationId: 'parent_uncertain_add',
+      queueItemId: 'parent_uncertain_item',
+    });
+    const remove = vi.spyOn(queue, 'remove');
+    const clear = vi.spyOn(queue, 'clear');
+    const before = structuredClone(queue.snapshot());
+    harness.controller.blockArchive();
+
+    await expect(harness.sessions.queueRemove(1, {
+      expectedSessionId: 'session-a',
+      expectedVersion: before.version,
+      identity: { mutationId: 'parent_uncertain_remove' },
+    })).rejects.toMatchObject({ publicError: { code: 'archive_io_uncertain' } });
+    await expect(harness.sessions.queueClear({
+      expectedSessionId: 'session-a',
+      expectedVersion: before.version,
+      identity: { mutationId: 'parent_uncertain_clear' },
+    })).rejects.toMatchObject({ publicError: { code: 'archive_io_uncertain' } });
+
+    expect(remove).not.toHaveBeenCalled();
+    expect(clear).not.toHaveBeenCalled();
+    expect(queue.snapshot()).toEqual(before);
+    await harness.workspace.close();
+  });
+
   it('passes explicit resume intent from an interrupted Queue item to isolated execution', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agentcode-app-session-resume-'));
     roots.push(root);
@@ -645,6 +731,39 @@ describe('AppSessionRuntime', () => {
     await harness.workspace.close();
   });
 
+  it('rejects stale confirmed Queue mutations without touching the replacement session Queue', async () => {
+    const harness = await createHarness({ createSessionIds: ['session-a', 'session-b'] });
+    await expect(
+      harness.sessions.runWhenIdleForSession(
+        'session-a',
+        () => harness.workspace.createSession({ name: 'next' }),
+      ),
+    ).resolves.toMatchObject({ kind: 'activated', session: { id: 'session-b' } });
+    const replacementQueue = harness.workspace.getActiveQueue();
+    await expect(replacementQueue.pause({ mutationId: 'new_session_pause' })).resolves.toMatchObject({
+      status: 'committed',
+    });
+    await expect(replacementQueue.add('new session work', 'default', {
+      mutationId: 'new_session_add',
+      queueItemId: 'new_session_item',
+    })).resolves.toMatchObject({ status: 'committed' });
+    const before = structuredClone(replacementQueue.snapshot());
+
+    await expect(harness.sessions.queueRemove(1, {
+      expectedSessionId: 'session-a',
+      expectedVersion: before.version,
+      identity: { mutationId: 'stale_confirmed_remove' },
+    })).rejects.toThrow('Active session changed');
+    await expect(harness.sessions.queueClear({
+      expectedSessionId: 'session-a',
+      expectedVersion: before.version,
+      identity: { mutationId: 'stale_confirmed_clear' },
+    })).rejects.toThrow('Active session changed');
+
+    expect(replacementQueue.snapshot()).toEqual(before);
+    await harness.workspace.close();
+  });
+
   it('does not leak a failed Queue pause latch across clear and keeps the restored Queue paused', async () => {
     const queueIo = createMemoryQueueIo();
     const harness = await createHarness({
@@ -791,7 +910,7 @@ describe('AppSessionRuntime', () => {
     await harness.workspace.close();
   });
 
-  it('durably returns a running Skill to paused Queue when the archive gate freezes during resolution', async () => {
+  it('freezes a running Skill without queue.fail when the parent archive gate freezes during resolution', async () => {
     const controllerReady = deferred<ControlledController>();
     const harness = await createHarness({
       resolveQueuedSkill: async () => {
@@ -805,7 +924,9 @@ describe('AppSessionRuntime', () => {
       },
     });
     controllerReady.unblock(harness.controller);
-    await harness.workspace.getActiveQueue().pause();
+    const queue = harness.workspace.getActiveQueue();
+    const fail = vi.spyOn(queue, 'fail');
+    await queue.pause();
     await harness.sessions.queueAddSkill({
       kind: 'skill',
       name: 'test',
@@ -815,13 +936,18 @@ describe('AppSessionRuntime', () => {
     });
 
     await harness.sessions.queueRun();
-    await waitFor(() => harness.runtime.getSnapshot().commandOutputs.at(-1)?.content.includes('skill_missing') === true);
+    await waitFor(() => harness.runtime.getSnapshot().commandOutputs.at(-1)?.content.includes('archive_io_uncertain') === true);
 
-    expect(harness.workspace.getActiveQueue().snapshot()).toMatchObject({
+    expect(queue.snapshot()).toMatchObject({
       paused: true,
-      items: [{ status: 'queued', payload: { kind: 'skill', name: 'test' } }],
+      items: [{ status: 'running', payload: { kind: 'skill', name: 'test' } }],
     });
+    expect(fail).not.toHaveBeenCalled();
     expect(harness.runtime.getSnapshot().commandOutputs.at(-1)?.content).toContain('Queue drain paused');
+    expect(harness.runtime.getSnapshot().commandOutputs.at(-1)?.content).toContain('archive_io_uncertain');
+    await expect(harness.sessions.queueRun()).rejects.toMatchObject({
+      publicError: { code: 'archive_io_uncertain' },
+    });
     await harness.workspace.close();
   });
 
@@ -906,6 +1032,7 @@ async function createHarness(options: {
   stopEndsIdle?: boolean;
   archiveBlocked?: boolean;
   completionStatus?: 'idle' | 'error';
+  skillArchiveUncertain?: boolean;
   onAgentModeChanged?: (mode: AgentMode) => void | Promise<void>;
   resolveQueuedSkill?: AppSessionRuntimeOptions['resolveQueuedSkill'];
   queueIo?: SessionQueueFileIo;
@@ -933,6 +1060,7 @@ async function createHarness(options: {
         options.stopEndsIdle ?? false,
         options.archiveBlocked ?? false,
         options.completionStatus ?? 'idle',
+        options.skillArchiveUncertain ?? false,
       );
       return controller;
     },
@@ -968,6 +1096,7 @@ class ControlledController implements RuntimeSessionController {
     private readonly stopEndsIdle = false,
     private archiveBlocked = false,
     private readonly completionStatus: 'idle' | 'error' = 'idle',
+    private readonly skillArchiveUncertain = false,
   ) {
     this.state = { messages: [], status: 'idle', mode };
   }
@@ -1016,6 +1145,16 @@ class ControlledController implements RuntimeSessionController {
     this.activeRunId = invocation.skillRunId;
     this.state = { ...this.state, status: 'streaming' };
     yield { type: 'state.changed', state: this.getState() };
+    if (this.skillArchiveUncertain) {
+      this.activeRunId = undefined;
+      this.state = {
+        ...this.state,
+        status: 'error',
+        lastError: new ArchiveIoUncertainError().publicError,
+      };
+      yield { type: 'state.changed', state: this.getState() };
+      return { status: 'rejected', message: 'Child Skill archive state is uncertain.' };
+    }
     await new Promise<void>((resolve) => {
       this.releaseTurn = resolve;
     });

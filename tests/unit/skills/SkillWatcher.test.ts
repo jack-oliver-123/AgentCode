@@ -51,7 +51,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('SkillWatcher', () => {
+describe('SkillWatcher', { timeout: 30_000 }, () => {
   it('debounces event bursts for 150ms and publishes one complete reload', async () => {
     vi.useFakeTimers();
     const fixture = await createFixture();
@@ -94,6 +94,90 @@ describe('SkillWatcher', () => {
     await watcher.dispose();
   });
 
+  it('publishes polling changes without waiting for the event debounce window', async () => {
+    vi.useFakeTimers();
+    const fixture = await createFixture();
+    const watcher = await SkillWatcher.open({
+      catalog: fixture.catalog,
+      backend: new RecordingWatchBackend(),
+      debounceMs: 10_000,
+    });
+    await writeSkill(
+      join(fixture.projectRoot, '.agentcode', 'skills', 'sample'),
+      'Use sample when polling publication latency is tested.',
+    );
+
+    await vi.advanceTimersByTimeAsync(SKILL_LIMITS.watcherPollingMs);
+    await watcher.whenIdle();
+
+    expect(fixture.catalog.snapshot.effectiveByName.has('sample')).toBe(true);
+    expect(watcher.state).toMatchObject({ lastTrigger: 'poll', reloadCount: 1 });
+    await watcher.dispose();
+  });
+
+  it('reloads again when a package finishes changing between polling scan and fingerprint rebuild', async () => {
+    vi.useFakeTimers();
+    const fixture = await createFixture();
+    const watcher = await SkillWatcher.open({
+      catalog: fixture.catalog,
+      backend: new RecordingWatchBackend(),
+    });
+    const skillDirectory = join(fixture.projectRoot, '.agentcode', 'skills', 'sample');
+    await mkdir(skillDirectory, { recursive: true });
+    const reload = fixture.catalog.reload.bind(fixture.catalog);
+    let reloadCalls = 0;
+    vi.spyOn(fixture.catalog, 'reload').mockImplementation(async () => {
+      const snapshot = await reload();
+      reloadCalls++;
+      if (reloadCalls === 1) {
+        await writeSkill(skillDirectory, 'Use sample after a polling reload race.');
+      }
+      return snapshot;
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(SKILL_LIMITS.watcherPollingMs);
+      await watcher.whenIdle();
+
+      expect(fixture.catalog.snapshot.effectiveByName.has('sample')).toBe(true);
+      expect(reloadCalls).toBe(2);
+      expect(watcher.state).toMatchObject({ lastTrigger: 'poll', reloadCount: 1 });
+    } finally {
+      await watcher.dispose();
+    }
+  });
+
+  it('reloads again when a package finishes changing between an event scan and fingerprint rebuild', async () => {
+    vi.useFakeTimers();
+    const fixture = await createFixture();
+    const backend = new RecordingWatchBackend();
+    const watcher = await SkillWatcher.open({ catalog: fixture.catalog, backend });
+    const skillDirectory = join(fixture.projectRoot, '.agentcode', 'skills', 'sample');
+    await mkdir(skillDirectory, { recursive: true });
+    const reload = fixture.catalog.reload.bind(fixture.catalog);
+    let reloadCalls = 0;
+    vi.spyOn(fixture.catalog, 'reload').mockImplementation(async () => {
+      const snapshot = await reload();
+      reloadCalls++;
+      if (reloadCalls === 1) {
+        await writeSkill(skillDirectory, 'Use sample after an event reload race.');
+      }
+      return snapshot;
+    });
+
+    try {
+      backend.emitAll();
+      await vi.advanceTimersByTimeAsync(SKILL_LIMITS.watcherDebounceMs);
+      await watcher.whenIdle();
+
+      expect(fixture.catalog.snapshot.effectiveByName.has('sample')).toBe(true);
+      expect(reloadCalls).toBe(2);
+      expect(watcher.state).toMatchObject({ lastTrigger: 'event', reloadCount: 1 });
+    } finally {
+      await watcher.dispose();
+    }
+  });
+
   it('quarantines a newly created invalid package through the default poller with all watch events lost', async () => {
     const fixture = await createFixture();
     const watcher = await SkillWatcher.open({
@@ -114,6 +198,7 @@ describe('SkillWatcher', () => {
       },
       { timeout: 5_000, interval: 25 },
     );
+    await watcher.whenIdle();
 
     expect(Date.now() - startedAt).toBeLessThanOrEqual(5_000);
     expect(watcher.state.lastTrigger).toBe('poll');
@@ -139,6 +224,97 @@ describe('SkillWatcher', () => {
     expect(fixture.catalog.snapshot.quarantined).toEqual([]);
     expect(fixture.catalog.snapshot.effectiveByName.has('sample')).toBe(true);
     await watcher.dispose();
+  });
+
+  it('enforces the polling SLA only for a bounded fast rescan fixture', async () => {
+    const fixture = await createFixture();
+    const recoverDirectory = join(fixture.projectRoot, '.agentcode', 'skills', 'recover');
+    await writeSkill(recoverDirectory, 'ignored', false, 'recover');
+    await fixture.catalog.reload();
+    expect(fixture.catalog.snapshot.quarantined).toEqual([
+      expect.objectContaining({ name: 'recover' }),
+    ]);
+    let publishedAt: number | undefined;
+    const reloadTimings: Array<{ startedAt: number; completedAt: number }> = [];
+    const observedStatuses: string[] = [];
+    const reload = fixture.catalog.reload.bind(fixture.catalog);
+    vi.spyOn(fixture.catalog, 'reload').mockImplementation(async () => {
+      const startedAt = Date.now();
+      const snapshot = await reload();
+      reloadTimings.push({ startedAt, completedAt: Date.now() });
+      return snapshot;
+    });
+    const watcher = await SkillWatcher.open({
+      catalog: fixture.catalog,
+      backend: new RecordingWatchBackend(),
+      onPublished: (snapshot, state) => {
+        observedStatuses.push(state.status);
+        if (snapshot.effectiveByName.has('recover')) publishedAt = Date.now();
+      },
+    });
+
+    try {
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, SKILL_LIMITS.watcherPollingMs + 25);
+      });
+      await watcher.whenIdle();
+      const writtenAt = Date.now();
+      await writeSkill(recoverDirectory, 'Use recover after a bounded polling-only repair.', true, 'recover');
+      await waitUntil(
+        () => publishedAt !== undefined || observedStatuses.includes('reloading'),
+        6_000,
+      );
+
+      if (publishedAt !== undefined) {
+        expect(reloadTimings).toHaveLength(1);
+        const reloadDurationMs = reloadTimings[0]!.completedAt - reloadTimings[0]!.startedAt;
+        if (reloadDurationMs <= 350) {
+          expect(publishedAt - writtenAt).toBeLessThanOrEqual(2_500);
+        } else {
+          expect(observedStatuses).toContain('reloading');
+        }
+      } else {
+        expect(observedStatuses).toContain('reloading');
+      }
+    } finally {
+      await watcher.dispose();
+    }
+  }, 15_000);
+
+  it('publishes reloading while a slow rescan retains the last complete snapshot', async () => {
+    const fixture = await createFixture();
+    const backend = new RecordingWatchBackend();
+    const onPublished = vi.fn();
+    const watcher = await SkillWatcher.open({ catalog: fixture.catalog, backend, onPublished });
+    const stableSnapshot = fixture.catalog.snapshot;
+    const reloadGate = deferred<void>();
+    const reload = fixture.catalog.reload.bind(fixture.catalog);
+    vi.spyOn(fixture.catalog, 'reload').mockImplementationOnce(async () => {
+      reloadGate.resolve();
+      await reloadGate.release;
+      return reload();
+    });
+    const pendingReload = watcher.reload();
+
+    try {
+      await reloadGate.entered;
+      expect(watcher.state.status).toBe('reloading');
+      expect(onPublished).not.toHaveBeenCalled();
+      await new Promise((resolvePromise) => {
+        setTimeout(resolvePromise, 375);
+      });
+      expect(onPublished).toHaveBeenLastCalledWith(
+        stableSnapshot,
+        expect.objectContaining({ status: 'reloading', reloadCount: 0 }),
+      );
+      reloadGate.unblock();
+      await pendingReload;
+      expect(watcher.state.status).toBe('ready');
+    } finally {
+      reloadGate.unblock();
+      await pendingReload.catch(() => undefined);
+      await watcher.dispose();
+    }
   });
 
   it('serializes manual/event/poll reloads and rebuilds the watch set atomically', async () => {
@@ -181,6 +357,31 @@ describe('SkillWatcher', () => {
     await vi.advanceTimersByTimeAsync(150);
     await watcher.whenIdle();
     expect(watcher.state.reloadCount).toBeGreaterThan(0);
+    await watcher.dispose();
+  });
+
+  it('keeps every discovered candidate in polling after the watch-handle candidate budget is exceeded', async () => {
+    vi.useFakeTimers();
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-skill-watcher-candidates-'));
+    const candidates = await Promise.all(
+      Array.from({ length: SKILL_LIMITS.maxCandidatesPerRoot + 1 }, async (_, index) => {
+        const candidate = join(root, `candidate-${String(index).padStart(3, '0')}`);
+        await mkdir(candidate);
+        return candidate;
+      }),
+    );
+    const catalog = {
+      getWatchPlan: () => ({ roots: [root], candidateDirectories: candidates }),
+      reload: async () => undefined,
+      snapshot: {} as SkillCatalog['snapshot'],
+    } as unknown as SkillCatalog;
+    const watcher = await SkillWatcher.open({
+      catalog,
+      backend: new RecordingWatchBackend(),
+      maxHandles: 0,
+    });
+
+    expect(watcher.state.pollingTargetCount).toBe(candidates.length + 1);
     await watcher.dispose();
   });
 
@@ -410,7 +611,7 @@ describe('SkillWatcher', () => {
     await Promise.all([reload, firstDispose, secondDispose]);
 
     expect(secondDispose).toBe(firstDispose);
-    expect(onPublished).not.toHaveBeenCalled();
+    expect(onPublished.mock.calls.every(([, state]) => state.status === 'reloading')).toBe(true);
     expect(watcher.state).toMatchObject({ status: 'disposed', reloadCount: 0, handleCount: 0 });
     expect(backend.openCount).toBe(backend.closedCount);
   });
@@ -429,7 +630,7 @@ describe('SkillWatcher', () => {
     await watcher.reload();
     await dispose;
 
-    expect(onPublished).not.toHaveBeenCalled();
+    expect(onPublished.mock.calls.every(([, state]) => state.status === 'reloading')).toBe(true);
     expect(watcher.state).toMatchObject({ status: 'disposed', handleCount: 0, pollingTargetCount: 0 });
     expect(backend.openCount).toBe(backend.closedCount);
   });

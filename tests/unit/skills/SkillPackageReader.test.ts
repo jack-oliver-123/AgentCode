@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { link, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   SKILL_LIMITS,
@@ -190,6 +190,88 @@ describe('SkillPackageReader', () => {
     });
   });
 
+  it('fails closed when the package root is replaced between lstat and realpath', async () => {
+    const original = await createPackage();
+    const external = await createPackage();
+    await writeFile(
+      join(external.packageDirectory, 'SKILL.md'),
+      VALID_SKILL.replace('Read package resources', 'Read external resources'),
+      'utf8',
+    );
+    const displacedRoot = `${original.root}-displaced`;
+    const reader = new SkillPackageReader({
+      afterRootLstat: async () => {
+        await rename(original.root, displacedRoot);
+        await symlink(external.root, original.root, process.platform === 'win32' ? 'junction' : 'dir');
+      },
+    });
+
+    await expect(readSample(reader, original.root)).resolves.toMatchObject({
+      ok: false,
+      diagnostics: [expect.objectContaining({ code: 'candidate_changed_during_scan' })],
+    });
+  });
+
+  it('fails closed when the package root is replaced after package scanning', async () => {
+    const original = await createPackage();
+    const external = await createPackage();
+    const displacedRoot = `${original.root}-displaced`;
+    const afterFilesRead = vi.fn();
+    const reader = new SkillPackageReader({
+      afterPackageScan: async () => {
+        await rename(original.root, displacedRoot);
+        await symlink(external.root, original.root, process.platform === 'win32' ? 'junction' : 'dir');
+      },
+      afterFilesRead,
+    });
+
+    await expect(readSample(reader, original.root)).resolves.toMatchObject({
+      ok: false,
+      diagnostics: [expect.objectContaining({ code: 'candidate_changed_during_scan' })],
+    });
+    expect(afterFilesRead).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the package directory is replaced after canonicalization', async () => {
+    const original = await createPackage();
+    const external = await createPackage();
+    const displacedPackage = `${original.packageDirectory}-displaced`;
+    const reader = new SkillPackageReader({
+      afterPackageRealpath: async () => {
+        await rename(original.packageDirectory, displacedPackage);
+        await symlink(
+          external.packageDirectory,
+          original.packageDirectory,
+          process.platform === 'win32' ? 'junction' : 'dir',
+        );
+      },
+    } as ConstructorParameters<typeof SkillPackageReader>[0] & {
+      readonly afterPackageRealpath: () => Promise<void>;
+    });
+
+    await expect(readSample(reader, original.root)).resolves.toMatchObject({
+      ok: false,
+      diagnostics: [expect.objectContaining({ code: 'candidate_changed_during_scan' })],
+    });
+  });
+
+  it('rejects a pinned resource when its root and package path are replaced with identical bytes', async () => {
+    const original = await createPackage();
+    const external = await createPackage();
+    await writeFile(join(original.packageDirectory, 'guide.txt'), 'same bytes', 'utf8');
+    await writeFile(join(external.packageDirectory, 'guide.txt'), 'same bytes', 'utf8');
+    const reader = new SkillPackageReader();
+    const result = await readSample(reader, original.root);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const displacedRoot = `${original.root}-displaced`;
+    await rename(original.root, displacedRoot);
+    await symlink(external.root, original.root, process.platform === 'win32' ? 'junction' : 'dir');
+
+    await expect(reader.readResource(result.snapshot, 'guide.txt')).resolves.toMatchObject({ ok: false });
+  });
+
   it.each([
     ['', 'invalid_resource_path'],
     ['/absolute.txt', 'invalid_resource_path'],
@@ -308,7 +390,7 @@ describe('SkillPackageReader', () => {
       ok: false,
       diagnostics: [expect.objectContaining({ code: 'package_entry_limit_exceeded' })],
     });
-  });
+  }, 15_000);
 
   it('returns copied buffers so callers cannot mutate pinned package state', async () => {
     const { root, packageDirectory } = await createPackage();

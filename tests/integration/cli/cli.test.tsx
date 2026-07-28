@@ -287,14 +287,14 @@ describe('runCli', () => {
     const stderrChunks: string[] = [];
     const exitCode = await runCli({
       bootstrap: async () => {
-        throw new Error('{"api_key":"plain-secret-123","authorization":"Digest foo, response=secret-digest-value"}');
+        throw new Error('{"api_key":"redact-me","authorization":"Digest foo, response=secret-digest-value"}');
       },
       stderr: createCapturingStderr(stderrChunks),
     });
 
     const stderr = stderrChunks.join('');
     expect(exitCode).toBe(1);
-    expect(stderr).not.toContain('plain-secret-123');
+    expect(stderr).not.toContain('redact-me');
     expect(stderr).not.toContain('secret-digest-value');
     expect(stderr).toContain('<redacted>');
   });

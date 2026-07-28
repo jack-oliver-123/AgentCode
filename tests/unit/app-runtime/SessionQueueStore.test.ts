@@ -274,8 +274,8 @@ describe('SessionQueueStore v2', () => {
       status: 'committed',
       generation: 1,
       queueItemId: 'durable_item',
-      item: { payload: { kind: 'prompt', text: 'run once' } },
     });
+    expect(replay.item).toBeUndefined();
     expect(restored.snapshot().items).toEqual([]);
     expect(await generationFiles(restored)).toEqual([
       '00000000000000000004-durable_pause.json',
@@ -501,6 +501,82 @@ describe('SessionQueueStore v2', () => {
     await expect(store.add('x'.repeat(4 * 1024 * 1024), 'default')).rejects.toThrow('Queue file exceeds');
     expect(openExclusive).not.toHaveBeenCalled();
     expect(store.snapshot()).toMatchObject({ generation: 0, items: [] });
+  });
+
+  it('starts and completes a large accepted item without duplicating its payload in mutation history', async () => {
+    const root = await tempRoot();
+    const store = await SessionQueueStore.open({ storageRoot: root, sessionId: SESSION_ID });
+    const payload = 'x'.repeat(1_450_000);
+
+    await expect(store.add(payload, 'default', {
+      mutationId: 'large_add',
+      queueItemId: 'large_item',
+    })).resolves.toMatchObject({ status: 'committed' });
+    await expect(store.startNext({ mutationId: 'large_start' })).resolves.toMatchObject({
+      status: 'committed',
+      queueItemId: 'large_item',
+    });
+    await expect(store.complete('large_item', { mutationId: 'large_complete' })).resolves.toMatchObject({
+      status: 'committed',
+    });
+    expect(store.snapshot().items).toEqual([]);
+  });
+
+  it('bounds compact mutation history while retaining active-item idempotency and recent conflicts', async () => {
+    const root = await tempRoot();
+    const store = await SessionQueueStore.open({ storageRoot: root, sessionId: SESSION_ID });
+    const identity = { mutationId: 'bounded_add', queueItemId: 'bounded_item' } as const;
+    await store.add('kept active', 'default', identity);
+
+    for (let index = 0; index < 40; index++) {
+      const mutationId = `bounded_${String(index).padStart(2, '0')}`;
+      if (index % 2 === 0) await store.pause({ mutationId });
+      else await store.resume({ mutationId });
+    }
+
+    const latestFile = (await generationFiles(store)).at(-1)!;
+    const persisted = JSON.parse(await readFile(join(store.queueDirectory, latestFile), 'utf8')) as {
+      mutationHistory: Array<Record<string, unknown>>;
+    };
+    expect(persisted.mutationHistory.length).toBeLessThanOrEqual(32);
+    expect(persisted.mutationHistory.every((entry) => !Object.hasOwn(entry, 'resultItem'))).toBe(true);
+    await expect(store.add('kept active', 'default', identity)).resolves.toMatchObject({
+      status: 'committed',
+      queueItemId: 'bounded_item',
+      item: { payload: { kind: 'prompt', text: 'kept active' } },
+    });
+    await expect(store.pause({ mutationId: 'bounded_39' })).rejects.toThrow(
+      'Queue mutation identity conflict: bounded_39',
+    );
+  });
+
+  it('keeps the current mutation parseable after compacting 32 active add identities', async () => {
+    const root = await tempRoot();
+    const store = await SessionQueueStore.open({ storageRoot: root, sessionId: SESSION_ID });
+    for (let index = 0; index < 32; index++) {
+      const suffix = String(index).padStart(2, '0');
+      await expect(store.add(`active ${suffix}`, 'default', {
+        mutationId: `active_add_${suffix}`,
+        queueItemId: `active_item_${suffix}`,
+      })).resolves.toMatchObject({ status: 'committed' });
+    }
+
+    await expect(store.startNext({ mutationId: 'active_start' })).resolves.toMatchObject({
+      status: 'committed',
+      queueItemId: 'active_item_00',
+    });
+    const reopened = await SessionQueueStore.open({ storageRoot: root, sessionId: SESSION_ID });
+    const snapshot = reopened.snapshot();
+    expect(snapshot).toMatchObject({
+      state: 'ready',
+      paused: true,
+    });
+    expect(snapshot.items).toHaveLength(32);
+    expect(snapshot.items[0]).toMatchObject({ queueItemId: 'active_item_00', interrupted: true });
+    await expect(reopened.add('active 00', 'default', {
+      mutationId: 'active_add_00',
+      queueItemId: 'active_item_00',
+    })).resolves.toMatchObject({ status: 'committed', queueItemId: 'active_item_00' });
   });
 
   it('rejects every possible torn byte offset of a directly-created final generation', async () => {

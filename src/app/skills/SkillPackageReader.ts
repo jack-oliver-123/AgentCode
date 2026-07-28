@@ -57,9 +57,17 @@ export type SkillResourceReadResult =
     }
   | { readonly ok: false; readonly error: SkillResourceError };
 
+interface DirectoryProof {
+  readonly lexicalPath: string;
+  readonly canonicalPath: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly nlink: number;
+}
+
 interface PackageLocation {
-  readonly root: string;
-  readonly packageDirectory: string;
+  readonly root: DirectoryProof;
+  readonly packageDirectory: DirectoryProof;
 }
 
 const PACKAGE_LOCATION = Symbol('agentcode.skillPackageLocation');
@@ -82,6 +90,9 @@ export interface SkillPackageReaderPort {
 }
 
 export interface SkillPackageReaderOptions {
+  readonly afterRootLstat?: () => void | Promise<void>;
+  readonly afterPackageRealpath?: () => void | Promise<void>;
+  readonly afterPackageScan?: () => void | Promise<void>;
   readonly afterFilesRead?: () => void | Promise<void>;
 }
 
@@ -97,7 +108,7 @@ export class SkillPackageReader implements SkillPackageReaderPort {
 
   async inspectPackage(input: ReadSkillPackageInput): Promise<SkillPackagePreflightResult> {
     try {
-      const prepared = await preparePackage(input);
+      const prepared = await preparePackage(input, this.options);
       return { ok: true, preflight: prepared.preflight };
     } catch (error) {
       return { ok: false, diagnostics: [packageDiagnostic(error)] };
@@ -106,8 +117,18 @@ export class SkillPackageReader implements SkillPackageReaderPort {
 
   async readPackage(input: ReadSkillPackageInput): Promise<SkillPackageReadResult> {
     try {
-      const prepared = await preparePackage(input);
-      const { canonicalPackage, canonicalRoot, entries, normalizedPackage, preflight } = prepared;
+      const prepared = await preparePackage(input, this.options);
+      const {
+        canonicalPackage,
+        canonicalRoot,
+        entries,
+        lexicalPackage,
+        lexicalRoot,
+        normalizedPackage,
+        packageStats,
+        preflight,
+        rootStats,
+      } = prepared;
       if (
         input.expectedPreflight !== undefined &&
         (input.expectedPreflight.fingerprint !== preflight.fingerprint ||
@@ -123,11 +144,19 @@ export class SkillPackageReader implements SkillPackageReaderPort {
       const fileContents = new Map<string, Buffer>();
       for (const entry of entries) {
         if (entry.type !== 'file') continue;
+        await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
+        await assertStableDirectory(lexicalPackage, packageStats, canonicalPackage, canonicalRoot);
         const fileLimit = entry.path === 'SKILL.md' ? SKILL_LIMITS.maxSkillFileBytes : SKILL_LIMITS.maxResourceBytes;
         fileContents.set(entry.path, await readHeldFile(canonicalPackage, entry.absolutePath, entry.stats, fileLimit));
+        await assertStableDirectory(lexicalPackage, packageStats, canonicalPackage, canonicalRoot);
+        await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
       }
       await this.options.afterFilesRead?.();
+      await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
+      await assertStableDirectory(lexicalPackage, packageStats, canonicalPackage, canonicalRoot);
       const postReadPreflight = createPreflight(await scanPackage(canonicalPackage));
+      await assertStableDirectory(lexicalPackage, packageStats, canonicalPackage, canonicalRoot);
+      await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
       if (!samePreflight(preflight, postReadPreflight)) {
         throw new PackageReadError(
           'candidate_changed_during_scan',
@@ -165,7 +194,10 @@ export class SkillPackageReader implements SkillPackageReaderPort {
       );
       const source = createSource(input.scope, normalizedPackage, parsed.value.name);
       const frozenResources = deepFreeze(resources);
-      const location = Object.freeze({ root: canonicalRoot, packageDirectory: canonicalPackage });
+      const location = Object.freeze({
+        root: directoryProof(lexicalRoot, canonicalRoot, rootStats),
+        packageDirectory: directoryProof(lexicalPackage, canonicalPackage, packageStats),
+      });
       const definition: SkillDefinition = deepFreeze({
         ...parsed.value,
         source,
@@ -202,15 +234,19 @@ export class SkillPackageReader implements SkillPackageReaderPort {
     }
 
     try {
-      const absolutePath = join(location.packageDirectory, ...normalized.path.split('/'));
+      await assertDirectoryProof(location.root);
+      await assertDirectoryProof(location.packageDirectory, location.root.canonicalPath);
+      const absolutePath = join(location.packageDirectory.canonicalPath, ...normalized.path.split('/'));
       const currentStats = await lstat(absolutePath);
       validateFileStats(currentStats);
       const buffer = await readHeldFile(
-        location.packageDirectory,
+        location.packageDirectory.canonicalPath,
         absolutePath,
         currentStats,
         SKILL_LIMITS.maxResourceBytes,
       );
+      await assertDirectoryProof(location.packageDirectory, location.root.canonicalPath);
+      await assertDirectoryProof(location.root);
       const resourceHash = sha256(buffer);
       if (resourceHash !== entry.sha256 || buffer.byteLength !== entry.size) {
         return resourceFailure('stale_skill_resource', 'Skill resource changed after the run snapshot was captured.');
@@ -236,9 +272,13 @@ function samePreflight(left: SkillPackagePreflight, right: SkillPackagePreflight
   );
 }
 
-async function preparePackage(input: ReadSkillPackageInput): Promise<{
+async function preparePackage(input: ReadSkillPackageInput, options: SkillPackageReaderOptions): Promise<{
   readonly normalizedPackage: string;
+  readonly lexicalRoot: string;
+  readonly rootStats: Stats;
   readonly canonicalRoot: string;
+  readonly lexicalPackage: string;
+  readonly packageStats: Stats;
   readonly canonicalPackage: string;
   readonly entries: readonly ScannedEntry[];
   readonly preflight: SkillPackagePreflight;
@@ -249,14 +289,35 @@ async function preparePackage(input: ReadSkillPackageInput): Promise<{
   if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
     throw new PackageReadError('unsafe_skill_root', 'Skill root is not a safe directory.');
   }
+  await options.afterRootLstat?.();
   const canonicalRoot = await realpath(lexicalRoot);
+  await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
   const lexicalPackage = join(lexicalRoot, ...normalizedPackage.split('/'));
   await assertSafeDirectoryChain(lexicalRoot, lexicalPackage);
+  const packageStats = await lstat(lexicalPackage);
+  assertSafeDirectory(packageStats);
+  await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
   const canonicalPackage = await realpath(lexicalPackage);
+  await options.afterPackageRealpath?.();
+  await assertStableDirectory(lexicalPackage, packageStats, canonicalPackage, canonicalRoot);
+  await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
   assertPathWithin(canonicalRoot, canonicalPackage);
   const entries = await scanPackage(canonicalPackage);
+  await options.afterPackageScan?.();
+  await assertStableDirectory(lexicalPackage, packageStats, canonicalPackage, canonicalRoot);
+  await assertStableDirectory(lexicalRoot, rootStats, canonicalRoot);
   const preflight = createPreflight(entries);
-  return { normalizedPackage, canonicalRoot, canonicalPackage, entries, preflight };
+  return {
+    normalizedPackage,
+    lexicalRoot,
+    rootStats,
+    canonicalRoot,
+    lexicalPackage,
+    packageStats,
+    canonicalPackage,
+    entries,
+    preflight,
+  };
 }
 
 function createPreflight(entries: readonly ScannedEntry[]): SkillPackagePreflight {
@@ -447,6 +508,66 @@ function sameIdentity(left: Stats, right: Stats): boolean {
     left.mtimeMs === right.mtimeMs &&
     left.ctimeMs === right.ctimeMs
   );
+}
+
+function assertSafeDirectory(stats: Stats): void {
+  if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error('directory is unsafe');
+}
+
+async function assertStableDirectory(
+  lexicalPath: string,
+  expected: Stats,
+  canonicalPath: string,
+  containmentRoot?: string,
+): Promise<void> {
+  try {
+    const current = await lstat(lexicalPath);
+    if (
+      !current.isDirectory() ||
+      current.isSymbolicLink() ||
+      current.nlink !== expected.nlink ||
+      current.dev !== expected.dev ||
+      current.ino !== expected.ino
+    ) {
+      throw new Error('directory identity changed');
+    }
+    const currentCanonical = await realpath(lexicalPath);
+    const normalize = (value: string): string => {
+      const normalized = resolve(value);
+      return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    };
+    if (normalize(currentCanonical) !== normalize(canonicalPath)) throw new Error('directory target changed');
+    if (containmentRoot !== undefined) assertPathWithin(containmentRoot, currentCanonical);
+  } catch {
+    throw new PackageReadError(
+      'candidate_changed_during_scan',
+      'Skill root changed while the package was being read.',
+    );
+  }
+}
+
+function directoryProof(lexicalPath: string, canonicalPath: string, stats: Stats): DirectoryProof {
+  return Object.freeze({
+    lexicalPath,
+    canonicalPath,
+    dev: stats.dev,
+    ino: stats.ino,
+    nlink: stats.nlink,
+  });
+}
+
+async function assertDirectoryProof(proof: DirectoryProof, containmentRoot?: string): Promise<void> {
+  const expected = await lstat(proof.lexicalPath);
+  if (
+    !expected.isDirectory() ||
+    expected.isSymbolicLink() ||
+    expected.dev !== proof.dev ||
+    expected.ino !== proof.ino ||
+    expected.nlink !== proof.nlink
+  ) {
+    throw new PackageReadError('candidate_changed_during_scan', 'Skill package directory identity changed.');
+  }
+  await assertStableDirectory(proof.lexicalPath, expected, proof.canonicalPath, containmentRoot);
 }
 
 function normalizeRelativePackagePath(value: string): string {

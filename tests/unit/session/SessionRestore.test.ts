@@ -292,6 +292,46 @@ describe('SessionRestore', () => {
     }
   });
 
+  it('projects a parent-started isolated Skill without a parent terminal as interrupted without replaying it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-restore-interrupted-skill-'));
+    const sessionId = '20260102-030405-ac69';
+    const sessionsDir = join(root, '.agentcode', 'sessions');
+    const filePath = join(sessionsDir, `${sessionId}.jsonl`);
+    await mkdir(sessionsDir, { recursive: true });
+    const started = {
+      _activity: 'skill.run.started',
+      schemaVersion: 1,
+      type: 'skill.run.started',
+      recordId: 'skill-run-start-run-69',
+      name: 'test',
+      sourceId: 'project-agentcode:test:test',
+      packageHash: 'a'.repeat(64),
+      skillRunId: 'run-69',
+      childArchiveRef: 'archive/run-69.jsonl',
+      createdAt: 10,
+      _ts: 10,
+    };
+    try {
+      await writeFile(filePath, `${JSON.stringify(started)}\n`, 'utf8');
+
+      const restored = await loadSession(filePath, root);
+
+      expect(restored.messages).toEqual([]);
+      expect(restored.providerContext).toEqual([]);
+      expect(restored.activities).toEqual([
+        expect.objectContaining({ type: 'skill.run.started', skillRunId: 'run-69' }),
+        expect.objectContaining({
+          type: 'skill.run.interrupted',
+          recordId: 'skill-run-start-run-69-interrupted',
+          skillRunId: 'run-69',
+          childArchiveRef: 'archive/run-69.jsonl',
+        }),
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('未知或损坏的 tagged record 不得降级恢复为 legacy message 或计入 turnCount', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agentcode-restore-tagged-records-'));
     const sessionsDir = join(root, '.agentcode', 'sessions');

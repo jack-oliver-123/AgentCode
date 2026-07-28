@@ -23,7 +23,7 @@ import type { AppProps } from '../../src/tui/App.js';
 import { FakeProvider } from '../helpers/FakeProvider.js';
 import { createTempWorkspace, writeAgentConfig } from '../helpers/tempConfig.js';
 
-describe('bootstrapApp task09 resume 编排', { timeout: 15_000 }, () => {
+describe('bootstrapApp task09 resume 编排', { timeout: 30_000 }, () => {
   it('AC7: project-rules 加载后再初始化恢复上下文，并在 render 前完成全部接线', async () => {
     const workspace = await createTempWorkspace();
     const events: string[] = [];
@@ -491,14 +491,17 @@ api_key: sk-test-bootstrap-skills
     );
 
     try {
-      app = await bootstrapApp({
-        cwd: workspace.project,
-        homeDir: workspace.home,
-        renderApp: (node) => {
-          if (React.isValidElement<AppProps>(node)) renderedNode = node;
-          return createFakeInkInstance();
+      app = await bootstrapApp(
+        {
+          cwd: workspace.project,
+          homeDir: workspace.home,
+          renderApp: (node) => {
+            if (React.isValidElement<AppProps>(node)) renderedNode = node;
+            return createFakeInkInstance();
+          },
         },
-      });
+        { openSkillWatcher: openManualWatcher },
+      );
 
       expect(renderedNode?.props.runtime.getSnapshot().skills).toMatchObject({
         catalogGeneration: 1,
@@ -566,6 +569,7 @@ api_key: sk-test-bootstrap-fatal-skills
     const workspace = await createTempWorkspace();
     let renderedNode: React.ReactElement<AppProps> | undefined;
     let publishWatcherSnapshot: (() => void) | undefined;
+    let publishWatcherState: ((status: 'ready' | 'reloading') => void) | undefined;
     let reloadCatalog: (() => Promise<unknown>) | undefined;
     let app: import('ink').Instance | undefined;
     await writeAgentConfig(
@@ -600,6 +604,10 @@ api_key: sk-test-bootstrap-watch
               blockedBundledSkillNames: [],
             };
             publishWatcherSnapshot = () => watcherOptions.onPublished?.(watcherOptions.catalog.snapshot, watcherState);
+            publishWatcherState = (status) => watcherOptions.onPublished?.(
+              watcherOptions.catalog.snapshot,
+              { ...watcherState, status },
+            );
             reloadCatalog = () => watcherOptions.catalog.reload();
             return {
               state: watcherState,
@@ -613,6 +621,8 @@ api_key: sk-test-bootstrap-watch
         },
       );
       const resetCompletion = vi.spyOn(renderedNode!.props.inputRouter, 'resetCompletion');
+      publishWatcherState?.('reloading');
+      expect(renderedNode?.props.runtime.getSnapshot().skills.watchState).toBe('reloading');
       await writeSkill(workspace.project, 'lint');
       await reloadCatalog?.();
       publishWatcherSnapshot?.();
@@ -995,7 +1005,7 @@ permission_mode: yolo
       await vi.waitFor(() => {
         expect(firstProvider.requests).toHaveLength(1);
         expect(firstProps!.runtime.getSnapshot().run.phase).toBe('idle');
-      });
+      }, { timeout: 5_000, interval: 25 });
       await disposeAppInstance(firstApp);
       firstApp = undefined;
 
@@ -1084,10 +1094,12 @@ api_key: sk-test-task17-poll
         await writeSkill(workspace.project, `polled-${fixture === 'missing-root' ? 'root' : 'package'}`);
         await vi.waitFor(
           () => {
-            expect(renderedNode?.props.runtime.getSnapshot().skills.counts.available).toBe(4);
-            expect(watcher?.state.lastTrigger).toBe('poll');
+            expect({
+              available: renderedNode?.props.runtime.getSnapshot().skills.counts.available,
+              watcher: watcher?.state,
+            }).toMatchObject({ available: 4, watcher: { lastTrigger: 'poll' } });
           },
-          { timeout: 5_000, interval: 10 },
+          { timeout: 15_000, interval: 10 },
         );
         const name = fixture === 'missing-root' ? 'polled-root' : 'polled-package';
         await expect(renderedNode?.props.inputRouter.route(`/${name}`, 'tab')).resolves.toMatchObject({

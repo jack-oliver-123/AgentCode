@@ -76,6 +76,8 @@ function formatActivity(activity: ChatSessionActivity): string {
           return `Skill unavailable after reload: ${activity.name}`;
         case 'skill.run.started':
           return `Skill run started: ${activity.name}`;
+        case 'skill.run.interrupted':
+          return `Skill run interrupted: ${activity.name}`;
         case 'skill.run.completed':
           return `Skill result: ${activity.name} completed`;
         case 'skill.run.failed':

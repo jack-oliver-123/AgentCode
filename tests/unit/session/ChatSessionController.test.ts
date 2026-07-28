@@ -1959,6 +1959,41 @@ describe('ChatSessionController - task09 会话持久化集成', () => {
     });
   });
 
+  it('keeps archive uncertainty authoritative when Stop races final turn persistence', async () => {
+    const archiveEntered = createDeferred<void>();
+    const archiveGate = createDeferred<void>();
+    let archiveState: 'ready' | 'archive_io_uncertain' = 'ready';
+    const sessionArchive = {
+      append: vi.fn(async () => {
+        archiveEntered.resolve();
+        await archiveGate.promise;
+        archiveState = 'archive_io_uncertain';
+        throw new ArchiveIoUncertainError();
+      }),
+      assertReady: vi.fn(() => {
+        if (archiveState === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
+      }),
+    };
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'must not be published' },
+      { type: 'response.complete' },
+    ]);
+    const controller = createController(provider, {}, { sessionArchive });
+    const statesPromise = collectStates(controller.submitUserText('start'));
+    await archiveEntered.promise;
+
+    await expect(controller.stopRun()).resolves.toEqual({ accepted: true });
+    archiveGate.resolve();
+    const states = await statesPromise;
+
+    expect(states.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [{ role: 'user' }],
+      lastError: { code: 'archive_io_uncertain', retryable: false },
+    });
+    expect(states.at(-1)?.messages).toHaveLength(1);
+  });
+
   it('restores typed Steer, Stop, and Review activities outside transcript turns', () => {
     const controller = createController(
       new FakeProvider([]),
@@ -2120,6 +2155,13 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
 
     const states = await collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
 
+    expect(archive.appendActivity).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'skill.run.started',
+      recordId: 'skill-run-start-skill-run-1',
+      skillRunId: 'skill-run-1',
+      childArchiveRef: 'archive/skill-run-1.jsonl',
+    }));
+    expect(archive.appendActivity.mock.invocationCallOrder[0]).toBeLessThan(child.run.mock.invocationCallOrder[0]!);
     expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledOnce();
     expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -2213,6 +2255,46 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
     expect(skillSessionRuntime.snapshot.activeChild).toBeUndefined();
     expect(beginExplicitChild).toHaveBeenCalledOnce();
     expect(endExplicitChild).toHaveBeenCalledWith('skill-run-1');
+    expect(states.at(-1)?.status).toBe('idle');
+  });
+
+  it('resumes an interrupted child without rewriting the committed parent start record', async () => {
+    const child = completedSkillController();
+    const archive = skillEnvelopeArchive(['committed']);
+    const startedActivity = {
+      type: 'skill.run.started' as const,
+      recordId: 'skill-run-start-skill-run-1',
+      name: 'test',
+      sourceId: 'project-agentcode:test:test',
+      packageHash: 'a'.repeat(64),
+      skillRunId: 'skill-run-1',
+      childArchiveRef: 'archive/skill-run-1.jsonl',
+      createdAt: 10,
+    };
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        initialActivities: [
+          startedActivity,
+          {
+            ...startedActivity,
+            type: 'skill.run.interrupted',
+            recordId: `${startedActivity.recordId}-interrupted`,
+            reason: 'Parent session ended before the isolated Skill terminal was committed.',
+          },
+        ],
+        sessionArchive: archive.port,
+        skillRunController: child.port,
+      },
+    );
+
+    const states = await collectStates(
+      controller.submitSkillInvocation(skillInvocation(), isolatedDefinition(), { resumeSkillRun: true }),
+    );
+
+    expect(archive.appendActivity).not.toHaveBeenCalled();
+    expect(child.run).toHaveBeenCalledWith(expect.objectContaining({ resume: true }));
     expect(states.at(-1)?.status).toBe('idle');
   });
 
@@ -2314,6 +2396,7 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
         { role: 'assistant', parts: [{ type: 'text', text: expect.stringContaining('Skill test stopped') }] },
       ],
       activities: [
+        expect.objectContaining({ type: 'skill', event: 'skill.run.started', name: 'test' }),
         expect.objectContaining({ type: 'stopped', runId: 'skill-run-1' }),
         expect.objectContaining({ type: 'skill', event: 'skill.run.stopped', name: 'test' }),
       ],
@@ -2359,6 +2442,7 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
         { role: 'assistant', parts: [{ type: 'text', text: 'bounded child summary' }] },
       ],
       activities: [
+        expect.objectContaining({ type: 'skill', event: 'skill.run.started', name: 'test' }),
         expect.objectContaining({ type: 'stopped', runId: 'skill-run-1' }),
         expect.objectContaining({
           id: 'terminal-skill-run-1',
@@ -2414,10 +2498,11 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
       expect(live.messages.map(({ role, parts }) => ({ role, parts }))).toEqual(
         restored.messages.map(({ role, parts }) => ({ role, parts })),
       );
-      expect(live.activities?.map((activity) => activity.type)).toEqual(['skill', 'stopped']);
+      expect(live.activities?.map((activity) => activity.type)).toEqual(['skill', 'stopped', 'skill']);
       expect(restored.activities?.map((activity) => activity.type)).toEqual([
-        'skill.run.completed',
+        'skill.run.started',
         'run.stopped',
+        'skill.run.completed',
       ]);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -2507,6 +2592,39 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
     });
     expect(provider.requests).toEqual([]);
   });
+
+  it('keeps archive uncertainty authoritative when Stop races the child failure', async () => {
+    const entered = createDeferred<void>();
+    const run = vi.fn(async function* (
+      request: SkillRunControllerRequest,
+    ): AsyncGenerator<SkillRunEvent, SkillRunControllerResult, undefined> {
+      entered.resolve();
+      await new Promise<void>((resolve) => request.signal?.addEventListener('abort', () => resolve(), { once: true }));
+      throw new ArchiveIoUncertainError();
+    });
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'must not run' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const controller = createController(provider, {}, { skillRunController: { run } });
+
+    const skillStatesPromise = collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    await entered.promise;
+    await expect(controller.stopRun()).resolves.toEqual({ accepted: true });
+    const skillStates = await skillStatesPromise;
+    expect(skillStates.at(-1)).toMatchObject({
+      status: 'error',
+      lastError: { code: 'archive_io_uncertain', retryable: false },
+    });
+
+    const promptStates = await collectStates(controller.submitUserText('blocked after child uncertainty'));
+    expect(promptStates.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'archive_io_uncertain' },
+    });
+    expect(provider.requests).toEqual([]);
+  });
 });
 
 function completedSkillController(): {
@@ -2560,6 +2678,7 @@ async function* completedSkillRun(
 
 function skillEnvelopeArchive(statuses: Array<'committed' | 'not_committed' | 'uncertain'>) {
   let state: 'ready' | 'archive_io_uncertain' = 'ready';
+  const appendActivity = vi.fn(async () => ({ status: 'committed' as const }));
   const appendSkillTurnEnvelope = vi.fn(async (_envelope: SkillTurnEnvelopeInput) => {
     const status = statuses.shift() ?? 'committed';
     if (status === 'uncertain') state = 'archive_io_uncertain';
@@ -2567,7 +2686,7 @@ function skillEnvelopeArchive(statuses: Array<'committed' | 'not_committed' | 'u
   });
   const port: SessionArchivePort = {
     append: async () => undefined,
-    appendActivity: async () => ({ status: 'committed' as const }),
+    appendActivity,
     appendSkillTurnEnvelope,
     reconcile: async () => ({ status: 'committed' as const }),
     assertReady: () => {
@@ -2577,7 +2696,7 @@ function skillEnvelopeArchive(statuses: Array<'committed' | 'not_committed' | 'u
       return state;
     },
   };
-  return { port, appendSkillTurnEnvelope };
+  return { port, appendActivity, appendSkillTurnEnvelope };
 }
 
 function skillInvocation(): SkillInvocation {

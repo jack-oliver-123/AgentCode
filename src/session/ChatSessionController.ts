@@ -166,6 +166,7 @@ export class ChatSessionController {
   private draft: ChatSessionDraft | undefined;
   private status: ChatSessionState['status'] = 'idle';
   private lastError: PublicError | undefined;
+  private executionFault: PublicError | undefined;
   private currentMode: AgentLoopMode;
   private storedPlan: PlanStep[] | undefined;
   /** 当前 turn 内累积的工具调用摘要 */
@@ -309,8 +310,15 @@ export class ChatSessionController {
   }
 
   assertExecutionReady(): void {
-    this.sessionArchive?.assertReady?.();
-    this.skillSessionRuntime?.assertExecutionReady();
+    if (this.executionFault?.code === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
+    try {
+      this.sessionArchive?.assertReady?.();
+      this.skillSessionRuntime?.assertExecutionReady();
+    } catch (error) {
+      const publicError = toPublicError(error);
+      if (publicError.code === 'archive_io_uncertain') this.executionFault = publicError;
+      throw error;
+    }
   }
 
   getContextStatus(): { estimatedTokens: number; contextWindow: number; compaction: string } {
@@ -562,6 +570,21 @@ export class ChatSessionController {
           return { status: 'rejected', message };
         }
 
+        const startedActivity: SessionArchiveActivity = {
+          type: 'skill.run.started',
+          recordId: `skill-run-start-${invocation.skillRunId}`,
+          name: definition.name,
+          sourceId: definition.source.sourceId,
+          packageHash: definition.packageHash,
+          skillRunId: invocation.skillRunId,
+          childArchiveRef: `archive/${invocation.skillRunId}.jsonl`,
+          createdAt: this.now(),
+        };
+        if (!this.activities.some((activity) => activity.id === startedActivity.recordId)) {
+          await this.persistRequiredSessionActivity(startedActivity);
+          this.activities.push(toChatSessionActivity(startedActivity));
+        }
+
         const userMessage = createSkillUiMessage('user', invocation.skillRunId, invocation.uiText, this.now());
         const generator = controller.run({
           skillRunId: invocation.skillRunId,
@@ -635,7 +658,7 @@ export class ChatSessionController {
       this.status = 'error';
       this.lastError =
         commitStatus === 'uncertain'
-          ? new ArchiveIoUncertainError().publicError
+          ? this.latchArchiveIoUncertain()
           : {
               code: 'skill_persistence_not_committed',
               message: 'Skill turn was not committed; retry with the same invocation identity.',
@@ -645,9 +668,11 @@ export class ChatSessionController {
       yield this.createStateChangedEvent();
       return { status: commitStatus, result: pending.result };
     } catch (error) {
+      const publicError = toPublicError(error);
+      if (publicError.code === 'archive_io_uncertain') this.executionFault = publicError;
       this.draft = undefined;
-      this.status = signal.aborted ? 'stopped' : 'error';
-      this.lastError = signal.aborted ? undefined : toPublicError(error);
+      this.status = publicError.code === 'archive_io_uncertain' || !signal.aborted ? 'error' : 'stopped';
+      this.lastError = publicError.code === 'archive_io_uncertain' || !signal.aborted ? publicError : undefined;
       endExplicitChild();
       yield this.createStateChangedEvent();
       return {
@@ -663,6 +688,12 @@ export class ChatSessionController {
         this.pendingSteers = [];
       }
     }
+  }
+
+  private latchArchiveIoUncertain(): PublicError {
+    const publicError = new ArchiveIoUncertainError().publicError;
+    this.executionFault = publicError;
+    return publicError;
   }
 
   async *submitUserText(text: string, options: SubmitUserTextOptions = {}): AsyncIterable<ChatSessionEvent> {
@@ -858,10 +889,20 @@ export class ChatSessionController {
       }
     } catch (error) {
       this.acceptingSteers = false;
-      if (signal.aborted) {
-        await this.completeTurn(userMessage, providerUserMessage, '', [], 'stopped');
+      const publicError = toPublicError(error);
+      if (publicError.code === 'archive_io_uncertain') {
+        this.executionFault = publicError;
+        this.failTurn(userMessage, providerUserMessage, publicError);
+      } else if (signal.aborted) {
+        try {
+          await this.completeTurn(userMessage, providerUserMessage, '', [], 'stopped');
+        } catch (completionError) {
+          const completionPublicError = toPublicError(completionError);
+          if (completionPublicError.code === 'archive_io_uncertain') this.executionFault = completionPublicError;
+          this.failTurn(userMessage, providerUserMessage, completionPublicError);
+        }
       } else {
-        this.failTurn(userMessage, providerUserMessage, toPublicError(error));
+        this.failTurn(userMessage, providerUserMessage, publicError);
       }
       yield this.createStateChangedEvent();
     } finally {
@@ -1134,6 +1175,23 @@ export class ChatSessionController {
     if (result.status !== 'committed') throw new SessionActivityCommitError(result.status);
   }
 
+  private async persistRequiredSessionActivity(activity: SessionArchiveActivity): Promise<void> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await this.persistSessionActivity(activity);
+        return;
+      } catch (error) {
+        if (error instanceof SessionActivityCommitError && error.status === 'not_committed' && attempt === 0) {
+          continue;
+        }
+        if (error instanceof SessionActivityCommitError && error.status === 'uncertain') {
+          throw new ArchiveIoUncertainError();
+        }
+        throw error;
+      }
+    }
+  }
+
   private async completeTurn(
     userMessage: ChatMessage,
     providerUserMessage: ProviderTextMessage,
@@ -1141,7 +1199,7 @@ export class ChatSessionController {
     turnMessages: ProviderChatMessage[],
     finishReason: string | undefined,
   ): Promise<void> {
-    if (finishReason !== 'stopped') this.assertExecutionReady();
+    this.assertExecutionReady();
     const completionTokens = this._turnCompletionTokens;
     this._turnCompletionTokens = 0;
     // 构建 assistant message，包含 tool_use parts + text part
@@ -1167,8 +1225,15 @@ export class ChatSessionController {
         try {
           await this.sessionArchive.append(appendedMessages);
         } catch (error) {
+          const publicError = toPublicError(error);
+          if (publicError.code === 'archive_io_uncertain') {
+            this.executionFault = publicError;
+            throw error;
+          }
           console.warn('[SessionArchive] 会话存档失败', error);
+          this.assertExecutionReady();
         }
+        this.assertExecutionReady();
       } else {
         this.assertExecutionReady();
         await this.sessionArchive.append(appendedMessages);
@@ -1436,6 +1501,7 @@ function toChatSessionActivity(activity: SessionArchiveActivity): ChatSessionAct
     case 'skill.deactivated':
     case 'skill.invalidated':
     case 'skill.run.started':
+    case 'skill.run.interrupted':
     case 'skill.run.completed':
     case 'skill.run.failed':
     case 'skill.run.stopped':

@@ -20,6 +20,7 @@ import type { SessionWorkspace } from '../../../src/app/session/SessionWorkspace
 import type { SkillCatalogSnapshot, SkillDefinition } from '../../../src/app/skills/types.js';
 import type { CommandContext } from '../../../src/commands/context.js';
 import type { CommandAction, CommandOperation } from '../../../src/commands/types.js';
+import { ArchiveIoUncertainError } from '../../../src/session/SessionArchive.js';
 
 const target: FrozenReviewTarget = {
   kind: 'worktree',
@@ -206,6 +207,82 @@ describe('AppCommandExecutor review lifecycle', () => {
     expect(runtime.getSnapshot().run).toMatchObject({ phase: 'idle', reviewActive: false });
     expect(setModeCap).toHaveBeenCalledWith({ agentMode: 'default', reviewActive: true });
     expect(setModeCap).toHaveBeenCalledWith({ agentMode: 'default', reviewActive: false });
+  });
+});
+
+describe('AppCommandExecutor Queue commands', () => {
+  it('routes direct and confirmed remove/clear through the session archive gate', async () => {
+    const harness = skillHarness();
+    harness.queueRemove.mockRejectedValue(new ArchiveIoUncertainError());
+    harness.queueClear.mockRejectedValue(new ArchiveIoUncertainError());
+    const context = commandContext(harness.runtime);
+
+    await expect(harness.executor.commit({
+      type: 'queue_remove',
+      idempotencyKey: 'direct-remove',
+      index: 1,
+      expectedVersion: 0,
+    }, context, { kind: 'queue.remove' })).rejects.toMatchObject({
+      publicError: { code: 'archive_io_uncertain' },
+    });
+    await expect(harness.executor.commit({
+      type: 'queue_clear',
+      idempotencyKey: 'direct-clear',
+      expectedVersion: 0,
+    }, context, { kind: 'queue.clear' })).rejects.toMatchObject({
+      publicError: { code: 'archive_io_uncertain' },
+    });
+
+    const requestBase = {
+      createdAt: 1,
+      sessionId: 'session-a',
+      activeRunPolicy: 'immediate' as const,
+      allowedInReadonly: true,
+    };
+    await expect(harness.executor.executeInteraction({
+      ...requestBase,
+      id: 'confirm-remove',
+      idempotencyKey: 'confirmed-remove',
+      operation: 'queue.remove',
+      kind: 'confirm-queue-remove',
+      index: 1,
+      queueVersion: 0,
+    }, { kind: 'confirmed' })).rejects.toMatchObject({
+      publicError: { code: 'archive_io_uncertain' },
+    });
+    await expect(harness.executor.executeInteraction({
+      ...requestBase,
+      id: 'confirm-clear',
+      idempotencyKey: 'confirmed-clear',
+      operation: 'queue.clear',
+      kind: 'confirm-queue-clear',
+      queueVersion: 0,
+    }, { kind: 'confirmed' })).rejects.toMatchObject({
+      publicError: { code: 'archive_io_uncertain' },
+    });
+
+    expect(harness.queueRemove).toHaveBeenCalledTimes(2);
+    expect(harness.queueRemove).toHaveBeenNthCalledWith(1, 1, {
+      expectedSessionId: 'session-a',
+      expectedVersion: 0,
+      identity: { mutationId: expect.any(String) },
+    });
+    expect(harness.queueRemove).toHaveBeenNthCalledWith(2, 1, {
+      expectedSessionId: 'session-a',
+      expectedVersion: 0,
+      identity: { mutationId: expect.any(String) },
+    });
+    expect(harness.queueClear).toHaveBeenCalledTimes(2);
+    expect(harness.queueClear).toHaveBeenNthCalledWith(1, {
+      expectedSessionId: 'session-a',
+      expectedVersion: 0,
+      identity: { mutationId: expect.any(String) },
+    });
+    expect(harness.queueClear).toHaveBeenNthCalledWith(2, {
+      expectedSessionId: 'session-a',
+      expectedVersion: 0,
+      identity: { mutationId: expect.any(String) },
+    });
   });
 });
 
@@ -474,6 +551,13 @@ function skillHarness(refreshCompletionSources?: (source: 'sessions' | 'memory' 
     _payload: Parameters<AppSessionRuntime['queueAddSkill']>[0],
     _identity: Parameters<AppSessionRuntime['queueAddSkill']>[1],
   ) => ({ accepted: true as const }));
+  const queueRemove = vi.fn(async (
+    _index: Parameters<AppSessionRuntime['queueRemove']>[0],
+    _input?: Parameters<AppSessionRuntime['queueRemove']>[1],
+  ) => undefined);
+  const queueClear = vi.fn(async (
+    _input?: Parameters<AppSessionRuntime['queueClear']>[0],
+  ) => undefined);
   const admitSkillCommand = vi.fn(async (
     input: Parameters<AppSessionRuntime['admitSkillCommand']>[0],
   ): ReturnType<AppSessionRuntime['admitSkillCommand']> => {
@@ -498,6 +582,8 @@ function skillHarness(refreshCompletionSources?: (source: 'sessions' | 'memory' 
   const sessions = {
     admitSkillCommand,
     queueAddSkill,
+    queueRemove,
+    queueClear,
     runForSession,
     runWhenIdle,
     runWhenIdleForSession,
@@ -558,6 +644,8 @@ function skillHarness(refreshCompletionSources?: (source: 'sessions' | 'memory' 
     skills,
     executor,
     queueAddSkill,
+    queueRemove,
+    queueClear,
     runWhenIdle,
     runWhenIdleForSession,
     resumeSession,

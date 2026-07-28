@@ -424,35 +424,21 @@ export class AppCommandExecutor implements CommandActionExecutor {
         this.appendAudit(action.idempotencyKey, 'queue.run', {});
         return undefined;
       case 'queue_remove':
-        if (action.expectedVersion !== undefined && this.options.workspace.getActiveQueue().snapshot().version !== action.expectedVersion) {
-          throw new Error('Queue changed before removal.');
-        }
         {
-          const queue = this.options.workspace.getActiveQueue();
-          let removed = await queue.remove(action.index, {
-            mutationId: toQueueIdentity(action.idempotencyKey),
+          const removed = await this.options.sessions.queueRemove(action.index, {
+            expectedSessionId: context.session.id,
+            ...(action.expectedVersion === undefined ? {} : { expectedVersion: action.expectedVersion }),
+            identity: { mutationId: toQueueIdentity(action.idempotencyKey) },
           });
-          if (removed.status === 'not_committed') {
-            removed = await queue.remove(action.index, { mutationId: removed.mutationId });
-          }
-          if (removed.status !== 'committed') throw new Error(`Queue remove is ${removed.status}.`);
-          this.options.sessions.publishCurrentState();
-          this.appendAudit(action.idempotencyKey, 'queue.remove', { index: action.index, itemId: removed.item?.id });
-          return removed.item;
+          this.appendAudit(action.idempotencyKey, 'queue.remove', { index: action.index, itemId: removed?.id });
+          return removed;
         }
       case 'queue_clear':
-        if (action.expectedVersion !== undefined && this.options.workspace.getActiveQueue().snapshot().version !== action.expectedVersion) {
-          throw new Error('Queue changed before clear.');
-        }
-        {
-          const queue = this.options.workspace.getActiveQueue();
-          let cleared = await queue.clear({ mutationId: toQueueIdentity(action.idempotencyKey) });
-          if (cleared.status === 'not_committed') {
-            cleared = await queue.clear({ mutationId: cleared.mutationId });
-          }
-          if (cleared.status !== 'committed') throw new Error(`Queue clear is ${cleared.status}.`);
-        }
-        this.options.sessions.publishCurrentState();
+        await this.options.sessions.queueClear({
+          expectedSessionId: context.session.id,
+          ...(action.expectedVersion === undefined ? {} : { expectedVersion: action.expectedVersion }),
+          identity: { mutationId: toQueueIdentity(action.idempotencyKey) },
+        });
         this.appendAudit(action.idempotencyKey, 'queue.clear', {});
         return undefined;
       case 'request_queue_remove':
@@ -556,39 +542,23 @@ export class AppCommandExecutor implements CommandActionExecutor {
         await this.options.refreshCompletionSources?.('permissions');
         return request.mode;
       case 'confirm-queue-remove': {
-        if (this.options.workspace.getActiveQueue().snapshot().version !== request.queueVersion) {
-          throw new Error('Queue changed before confirmation.');
-        }
-        const queue = this.options.workspace.getActiveQueue();
-        let removed = await queue.remove(request.index, {
-          mutationId: toQueueIdentity(request.idempotencyKey),
+        const removed = await this.options.sessions.queueRemove(request.index, {
+          expectedSessionId: request.sessionId,
+          expectedVersion: request.queueVersion,
+          identity: { mutationId: toQueueIdentity(request.idempotencyKey) },
         });
-        if (removed.status === 'not_committed') {
-          removed = await queue.remove(request.index, { mutationId: removed.mutationId });
-        }
-        if (removed.status !== 'committed') throw new Error(`Queue remove is ${removed.status}.`);
-        this.options.sessions.publishCurrentState();
         this.appendAudit(request.idempotencyKey, 'queue.remove', {
           index: request.index,
-          itemId: removed.item?.id,
+          itemId: removed?.id,
         });
-        return removed.item;
+        return removed;
       }
       case 'confirm-queue-clear':
-        if (this.options.workspace.getActiveQueue().snapshot().version !== request.queueVersion) {
-          throw new Error('Queue changed before confirmation.');
-        }
-        {
-          const queue = this.options.workspace.getActiveQueue();
-          let cleared = await queue.clear({
-            mutationId: toQueueIdentity(request.idempotencyKey),
-          });
-          if (cleared.status === 'not_committed') {
-            cleared = await queue.clear({ mutationId: cleared.mutationId });
-          }
-          if (cleared.status !== 'committed') throw new Error(`Queue clear is ${cleared.status}.`);
-        }
-        this.options.sessions.publishCurrentState();
+        await this.options.sessions.queueClear({
+          expectedSessionId: request.sessionId,
+          expectedVersion: request.queueVersion,
+          identity: { mutationId: toQueueIdentity(request.idempotencyKey) },
+        });
         this.appendAudit(request.idempotencyKey, 'queue.clear', {});
         return undefined;
       case 'session-picker':

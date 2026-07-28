@@ -1,4 +1,4 @@
-import { link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -335,6 +335,161 @@ describe('SessionArchive', () => {
     }
   }, 120_000);
 
+  it('修复提交边界出现并发追加时不截断任何字节并进入 uncertain', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-repair-race-'));
+    let writeFailed = false;
+    let archivePath = '';
+    const io: Partial<SessionArchiveFileIo> = {
+      write: async (handle, buffer, offset, length, position) => {
+        if (!writeFailed) {
+          writeFailed = true;
+          await handle.write(buffer, offset, Math.min(7, length), position);
+          throw new Error('injected partial write');
+        }
+        return handle.write(buffer, offset, length, position);
+      },
+    };
+    const beforeArchiveRepairCommit = vi.fn(async () => {
+      await appendFile(archivePath, 'concurrent-bytes', 'utf8');
+    });
+    try {
+      const archive = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        now: () => 101,
+        randomHex: () => 'ac80',
+        io,
+        beforeArchiveRepairCommit,
+      } as ConstructorParameters<typeof SessionArchive>[0] & {
+        readonly beforeArchiveRepairCommit: () => Promise<void>;
+      });
+      archivePath = archive.filePath;
+
+      await expect(archive.appendActivity(createSkillActivities()[0]!)).resolves.toEqual({ status: 'uncertain' });
+
+      expect(beforeArchiveRepairCommit).toHaveBeenCalledOnce();
+      expect(archive.state).toBe('archive_io_uncertain');
+      const entries = await readdir(join(root, '.agentcode', 'sessions'));
+      const contents = await Promise.all(
+        entries.map((entry) => readFile(join(root, '.agentcode', 'sessions', entry), 'utf8')),
+      );
+      expect(contents.join('\n')).toContain('concurrent-bytes');
+
+      const restarted = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        resume: { sessionId: archive.sessionId },
+      });
+      await expect(restarted.appendActivity(createSkillActivities()[0]!)).resolves.toEqual({ status: 'uncertain' });
+      expect(restarted.state).toBe('archive_io_uncertain');
+
+      const ordinaryRestart = new SessionArchive({
+        sessionsDir: join(root, '.agentcode', 'sessions'),
+        resume: { sessionId: archive.sessionId },
+      });
+      await ordinaryRestart.append([{ role: 'user', content: 'must not be accepted after a failed repair' }]);
+      expect(ordinaryRestart.state).toBe('archive_io_uncertain');
+      expect(() => ordinaryRestart.assertReady()).toThrow(/archive_io_uncertain/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('final repair marker directory sync failure preserves the canonical target and fails closed after restart', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-repair-cleanup-sync-'));
+    const sessionsDir = join(root, '.agentcode', 'sessions');
+    const sessionId = '20260102-030405-cafe';
+    const filePath = join(sessionsDir, `${sessionId}.jsonl`);
+    const validLine = JSON.stringify({
+      role: 'user',
+      content: 'preserved',
+      _ts: 1,
+      _ui: { id: 'old-user', createdAt: 1, author: 'user' },
+    });
+    let syncCalls = 0;
+    const syncArchiveDirectory = vi.fn(async () => {
+      syncCalls++;
+      if (syncCalls === 3) throw new Error('injected final directory sync failure');
+    });
+    try {
+      await mkdir(sessionsDir, { recursive: true });
+      await writeFile(filePath, `${validLine}\n{"partial"`, 'utf8');
+      const before = await stat(filePath);
+      const archive = new SessionArchive({
+        sessionsDir,
+        resume: {
+          sessionId,
+          repairOffset: Buffer.byteLength(`${validLine}\n`, 'utf8'),
+          expectedFile: {
+            size: before.size,
+            mtimeMs: before.mtimeMs,
+            dev: before.dev,
+            ino: before.ino,
+          },
+        },
+        syncArchiveDirectory,
+      });
+
+      await expect(archive.appendSkillTurnEnvelope(createSkillTurnEnvelope())).resolves.toEqual({ status: 'uncertain' });
+      await expect(archive.reconcile()).resolves.toEqual({ status: 'uncertain' });
+      expect(archive.state).toBe('archive_io_uncertain');
+      expect(syncArchiveDirectory).toHaveBeenCalledTimes(5);
+      await expect(readFile(filePath, 'utf8')).resolves.toBe(`${validLine}\n`);
+
+      const restarted = new SessionArchive({ sessionsDir, resume: { sessionId } });
+      await expect(restarted.appendSkillTurnEnvelope(createSkillTurnEnvelope())).resolves.toEqual({ status: 'uncertain' });
+      expect(restarted.state).toBe('archive_io_uncertain');
+      await expect(readFile(filePath, 'utf8')).resolves.toBe(`${validLine}\n`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when the displaced archive is replaced with identical bytes after canonical install', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-displaced-identity-'));
+    const sessionsDir = join(root, '.agentcode', 'sessions');
+    const sessionId = '20260102-030405-face';
+    const filePath = join(sessionsDir, `${sessionId}.jsonl`);
+    const validLine = JSON.stringify({
+      role: 'user',
+      content: 'preserved',
+      _ts: 1,
+      _ui: { id: 'old-user', createdAt: 1, author: 'user' },
+    });
+    const afterArchiveRepairInstall = vi.fn(async ({ displacedPath }: { readonly displacedPath: string }) => {
+      const content = await readFile(displacedPath);
+      await rm(displacedPath);
+      await writeFile(displacedPath, content);
+    });
+    try {
+      await mkdir(sessionsDir, { recursive: true });
+      await writeFile(filePath, `${validLine}\n{"partial"`, 'utf8');
+      const before = await stat(filePath);
+      const archive = new SessionArchive({
+        sessionsDir,
+        resume: {
+          sessionId,
+          repairOffset: Buffer.byteLength(`${validLine}\n`, 'utf8'),
+          expectedFile: {
+            size: before.size,
+            mtimeMs: before.mtimeMs,
+            dev: before.dev,
+            ino: before.ino,
+          },
+        },
+        afterArchiveRepairInstall,
+      });
+
+      await expect(archive.appendSkillTurnEnvelope(createSkillTurnEnvelope())).resolves.toEqual({ status: 'uncertain' });
+      expect(afterArchiveRepairInstall).toHaveBeenCalledOnce();
+      expect(archive.state).toBe('archive_io_uncertain');
+
+      const restarted = new SessionArchive({ sessionsDir, resume: { sessionId } });
+      await expect(restarted.appendSkillTurnEnvelope(createSkillTurnEnvelope())).resolves.toEqual({ status: 'uncertain' });
+      expect(restarted.state).toBe('archive_io_uncertain');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('write 报错但完整目标已落盘时重新 fsync 并判定 committed', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-full-write-error-'));
     let failed = false;
@@ -439,7 +594,7 @@ describe('SessionArchive', () => {
     }
   });
 
-  it('torn tail 已截断但 fsync 失败时保持 uncertain，后续 absent 仲裁必须成功 fsync 才返回 not_committed', async () => {
+  it('临时修复副本 fsync 失败时保留原 torn tail，后续仲裁成功后才返回 not_committed', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agentcode-archive-truncate-sync-error-'));
     let writeFailed = false;
     let readBlocked = true;
@@ -475,13 +630,13 @@ describe('SessionArchive', () => {
       await expect(archive.appendActivity(createSkillActivities()[0]!)).resolves.toEqual({ status: 'uncertain' });
       readBlocked = false;
       await expect(archive.reconcile()).resolves.toEqual({ status: 'uncertain' });
-      expect(await readFile(archive.filePath)).toHaveLength(0);
+      expect((await readFile(archive.filePath)).length).toBeGreaterThan(0);
       expect(successfulSyncs).toBe(0);
       expect(archive.state).toBe('archive_io_uncertain');
 
       syncBlocked = false;
       await expect(archive.reconcile()).resolves.toEqual({ status: 'not_committed' });
-      expect(successfulSyncs).toBe(1);
+      expect(successfulSyncs).toBe(2);
       expect(archive.state).toBe('ready');
     } finally {
       await rm(root, { recursive: true, force: true });
