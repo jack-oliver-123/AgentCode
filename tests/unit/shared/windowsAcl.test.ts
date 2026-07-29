@@ -43,16 +43,43 @@ describe('windowsAcl', () => {
     });
     expect(calls[1]).toMatchObject({
       file: 'C:\\Windows\\System32\\icacls.exe',
-      args: ['C:\\private path', '/setowner', 'DOMAIN\\user'],
+      args: ['C:\\private path', '/inheritance:r', '/grant:r', `*${USER_SID}:(OI)(CI)F`, `*${SYSTEM_SID}:(OI)(CI)F`],
     });
     expect(calls[2]).toMatchObject({
       file: 'C:\\Windows\\System32\\icacls.exe',
-      args: ['C:\\private path', '/inheritance:r', '/grant:r', `*${USER_SID}:(OI)(CI)F`, `*${SYSTEM_SID}:(OI)(CI)F`],
+      args: ['C:\\private path', '/setowner', 'DOMAIN\\user'],
     });
     expect(calls[3]?.file).toBe('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
     expect(calls[3]?.args.slice(0, 4)).toEqual(['-NoProfile', '-NonInteractive', '-Command', expect.any(String)]);
     expect(calls[3]?.args[3]).not.toContain('C:\\private path');
     expect(calls[3]?.env?.['AGENTCODE_ACL_TARGET']).toBe('C:\\private path');
+  });
+
+  it('grants the current user full control before setowner on restricted parent ACLs', async () => {
+    const target = 'C:\\restricted parent\\private';
+    const snapshot = validRootChainSnapshot();
+    snapshot.rootPath = target;
+    snapshot.targetPath = target;
+    snapshot.entries[0]!.path = target;
+    let rootAclSecured = false;
+    const execFile: ExecFileRunner = async (file, args) => {
+      if (file.endsWith('\\whoami.exe')) return { stdout: '"DOMAIN\\user","S-1-5-21-1000"\r\n', stderr: '' };
+      if (file.endsWith('\\powershell.exe')) {
+        return { stdout: JSON.stringify(snapshot), stderr: '' };
+      }
+      if (args.includes('/inheritance:r')) {
+        rootAclSecured = true;
+        return { stdout: '', stderr: '' };
+      }
+      if (args.includes('/setowner') && !rootAclSecured) {
+        throw Object.assign(new Error('Access is denied.'), { code: 5 });
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    await expect(
+      createWindowsAclPort({ execFile, systemRoot: 'C:\\Windows' }).secureRoot(target),
+    ).resolves.toBeUndefined();
   });
 
   it('canonicalizes ACL targets with Windows path semantics on every host', async () => {

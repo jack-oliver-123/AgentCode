@@ -134,12 +134,13 @@ export function createWindowsAclPort(options: CreateWindowsAclPortOptions = {}):
     async secureRoot(path: string): Promise<void> {
       const target = win32.resolve(path);
       const identity = await getIdentity();
-      await execFile(systemTools.icacls, [target, '/setowner', identity.account], {});
+      // 新建目录的 owner 可收紧 DACL，但父 ACL 可能未授予 WRITE_OWNER；先补足当前用户权限。
       await execFile(
         systemTools.icacls,
         [target, '/inheritance:r', '/grant:r', `*${identity.sid}:(OI)(CI)F`, `*${SYSTEM_SID}:(OI)(CI)F`],
         {},
       );
+      await execFile(systemTools.icacls, [target, '/setowner', identity.account], {});
       const chain = await readAclChainSnapshot(execFile, systemTools.powershell, target);
       validateWindowsAclRootChain(chain, { userSid: identity.sid, target });
     },
