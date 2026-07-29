@@ -2320,12 +2320,49 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
       lastError: { code: 'skill_persistence_not_committed', retryable: true },
     });
 
-    const second = await collectStates(controller.submitSkillInvocation(invocation, definition));
+    const second = await collectStates(controller.submitSkillInvocation(
+      { ...invocation, skillRunId: 'skill-run-retry' },
+      definition,
+    ));
     expect(second.at(-1)).toMatchObject({ status: 'idle', messages: [{ role: 'user' }, { role: 'assistant' }] });
     expect(child.run).toHaveBeenCalledOnce();
     expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledTimes(2);
     expect(archive.appendSkillTurnEnvelope.mock.calls[0]?.[0].transactionId).toBe('skill-run-1');
     expect(archive.appendSkillTurnEnvelope.mock.calls[1]?.[0].transactionId).toBe('skill-run-1');
+  });
+
+  it('在 failed Skill 结果中明确提示已完成工具副作用不会回滚', async () => {
+    const archive = skillEnvelopeArchive(['committed']);
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        sessionArchive: archive.port,
+        skillRunController: failedSkillController(),
+      },
+    );
+
+    const states = await collectStates(
+      controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()),
+    );
+
+    expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summary: expect.objectContaining({
+          content: expect.stringContaining('Completed tool side effects are not rolled back.'),
+        }),
+      }),
+    );
+    expect(states.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [
+        { role: 'user' },
+        {
+          role: 'assistant',
+          parts: [{ type: 'text', text: expect.stringContaining('Completed tool side effects are not rolled back.') }],
+        },
+      ],
+    });
   });
 
   it('publishes a committed stopped Skill terminal in the current process', async () => {
@@ -2387,13 +2424,19 @@ describe('ChatSessionController - isolated Skill 显式主 turn', () => {
     expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledWith(
       expect.objectContaining({
         result: expect.objectContaining({ type: 'skill.run.stopped' }),
+        summary: expect.objectContaining({
+          content: expect.stringContaining('Completed tool side effects are not rolled back.'),
+        }),
       }),
     );
     expect(states.at(-1)).toMatchObject({
       status: 'stopped',
       messages: [
         { role: 'user', parts: [{ type: 'text', text: '/skill test --focus' }] },
-        { role: 'assistant', parts: [{ type: 'text', text: expect.stringContaining('Skill test stopped') }] },
+        {
+          role: 'assistant',
+          parts: [{ type: 'text', text: expect.stringContaining('Completed tool side effects are not rolled back.') }],
+        },
       ],
       activities: [
         expect.objectContaining({ type: 'skill', event: 'skill.run.started', name: 'test' }),
@@ -2633,6 +2676,45 @@ function completedSkillController(): {
 } {
   const run = vi.fn((request: SkillRunControllerRequest) => completedSkillRun(request));
   return { port: { run }, run };
+}
+
+function failedSkillController(): SkillRunControllerPort {
+  return {
+    run: async function* (request) {
+      const childArchiveRef = `archive/${request.skillRunId}.jsonl`;
+      yield {
+        type: 'skill.run.started',
+        skillRunId: request.skillRunId,
+        name: request.definition.name,
+        packageHash: request.definition.packageHash,
+      };
+      const activity = {
+        type: 'skill.run.failed' as const,
+        recordId: `terminal-${request.skillRunId}`,
+        skillRunId: request.skillRunId,
+        name: request.definition.name,
+        sourceId: request.definition.source.sourceId,
+        packageHash: request.definition.packageHash,
+        childArchiveRef,
+        reason: 'provider failed after a write',
+        createdAt: 1234,
+      };
+      yield {
+        type: 'skill.run.failed',
+        skillRunId: request.skillRunId,
+        name: request.definition.name,
+        code: 'provider_error',
+        message: activity.reason,
+      };
+      return {
+        status: 'failed',
+        code: 'provider_error',
+        message: activity.reason,
+        childArchiveRef,
+        activity,
+      };
+    },
+  };
 }
 
 async function* completedSkillRun(

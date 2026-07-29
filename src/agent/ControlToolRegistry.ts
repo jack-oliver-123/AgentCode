@@ -4,6 +4,7 @@ import {
   RESERVED_CONTROL_TOOL_NAMES,
   type ReservedControlToolName,
 } from '../tools/scopedRegistry.js';
+import type { ProviderTextMessage } from '../providers/types.js';
 import type {
   ProviderToolCall,
   ProviderToolDeclaration,
@@ -37,6 +38,11 @@ export interface ValidatedControlToolCall<TName extends ReservedControlToolName>
   readonly input: ControlToolInputByName[TName];
 }
 
+export type ControlToolExecutionResult = ToolExecutionResult & {
+  /** Internal messages appended after paired tool results and hidden from tool result payloads/events. */
+  readonly continuationMessages?: readonly ProviderTextMessage[];
+};
+
 export type AgentControlToolHandler<
   TName extends ReservedControlToolName,
   TContext,
@@ -44,7 +50,7 @@ export type AgentControlToolHandler<
 > = (
   call: ValidatedControlToolCall<TName>,
   context: TContext,
-) => AsyncGenerator<TEvent, ToolExecutionResult>;
+) => AsyncGenerator<TEvent, ControlToolExecutionResult>;
 
 export interface ControlToolHandlers<TContext, TEvent> {
   readonly activateSkill: AgentControlToolHandler<
@@ -65,5 +71,5 @@ export interface ControlToolPort<TContext, TEvent> {
   dispatch(
     call: ProviderToolCall,
     context: TContext,
-  ): AsyncGenerator<TEvent, ToolExecutionResult>;
+  ): AsyncGenerator<TEvent, ControlToolExecutionResult>;
 }

@@ -55,15 +55,71 @@ describe('SkillHistoryBuilder', () => {
       parentMessages: turns(20, 20),
       invocation: { role: 'user', content: 'i'.repeat(10) },
       modelId: 'gpt-4',
-      contextWindowTokens: 400,
+      contextWindowTokens: 800,
     });
 
     expect(result).toMatchObject({ ok: true, mode: 'recent' });
     if (result.ok) {
       expect(result.messages.length).toBeGreaterThan(0);
+      expect(result.messages.length).toBeLessThan(40);
       expect(result.messages[0]?.role).toBe('user');
       expect(result.messages.at(-1)?.content).toContain('assistant');
     }
+  });
+
+  it('recent 将 assistant tool call 的 ID、名称和参数计入历史预算', async () => {
+    const parent: ChatMessage[] = [
+      { role: 'user', content: 'tool turn' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'large-call', name: 'read_file', argumentsText: 'x'.repeat(300) }],
+      },
+      { role: 'tool', toolCallId: 'large-call', toolName: 'read_file', content: 'result', isError: false },
+      { role: 'assistant', content: 'done' },
+    ];
+
+    const result = await new SkillHistoryBuilder(streamProvider([]), {
+      estimateTokens: (text) => text.length,
+    }).build({
+      policy: { mode: 'recent', turns: 1 },
+      parentMessages: parent,
+      invocation: { role: 'user', content: 'i' },
+      modelId: 'gpt-4',
+      contextWindowTokens: 400,
+    });
+
+    expect(result).toEqual({ ok: true, mode: 'recent', messages: [] });
+  });
+
+  it('summary 在结构化 tool call 超出摘要输入预算时不会调用 Provider', async () => {
+    const provider = streamProvider([
+      { type: 'content.delta', delta: 'must not summarize' },
+      { type: 'response.complete' },
+    ]);
+    const parent: ChatMessage[] = [
+      { role: 'user', content: 'tool turn' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'large-call', name: 'write_file', argumentsText: 'x'.repeat(300) }],
+      },
+      { role: 'tool', toolCallId: 'large-call', toolName: 'write_file', content: 'done', isError: false },
+      { role: 'assistant', content: 'done' },
+    ];
+
+    const result = await new SkillHistoryBuilder(provider, {
+      estimateTokens: (text) => text.length,
+    }).build({
+      policy: { mode: 'summary' },
+      parentMessages: parent,
+      invocation: { role: 'user', content: 'i' },
+      modelId: 'gpt-4',
+      contextWindowTokens: 400,
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'skill_history_budget_exceeded' } });
+    expect(provider.requests).toEqual([]);
   });
 
   it('当前 invocation 本身超出 history budget 时在 Provider 前拒绝', async () => {

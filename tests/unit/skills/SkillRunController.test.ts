@@ -173,6 +173,32 @@ describe('SkillRunController', () => {
     expect(provider.requests[1]).toMatchObject({ tools: [], toolChoice: 'none' });
   });
 
+  it('在调用结果摘要 Provider 前限制 child finalText 的输入预算', async () => {
+    const long = 'x'.repeat(1_000);
+    const provider = new FakeProvider([
+      [
+        { type: 'content.delta', delta: long },
+        { type: 'response.complete' },
+      ],
+      [
+        { type: 'content.delta', delta: 'ok' },
+        { type: 'response.complete' },
+      ],
+    ]);
+    const controller = await createController(provider, {
+      mainContextWindowTokens: 1_000,
+      resultTokenEstimator: (text) => text.length,
+    });
+
+    const output = await collect(controller.run(request(definition('test'))));
+
+    expect(output.result).toMatchObject({ status: 'completed', summary: 'ok', fallback: false });
+    expect(provider.requests).toHaveLength(2);
+    expect(provider.requests[1]?.messages).toEqual([
+      { role: 'user', content: 'x'.repeat(500) },
+    ]);
+  });
+
   it('settles as stopped when Stop aborts the child result summary', async () => {
     const abort = new AbortController();
     const long = 'result '.repeat(1_000);

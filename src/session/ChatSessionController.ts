@@ -147,6 +147,7 @@ export type RecordedSteerAcceptance =
 
 const DEFAULT_TOOL_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_TOOL_OUTPUT_BYTES = 64 * 1024;
+const SKILL_SIDE_EFFECTS_NOTICE = 'Completed tool side effects are not rolled back.';
 
 export class ChatSessionController {
   private readonly provider: ChatModelProvider;
@@ -517,10 +518,24 @@ export class ChatSessionController {
       yield this.createStateChangedEvent();
       return { status: 'rejected', message };
     }
+    if (pending === undefined) {
+      const matchingPending = [...this.pendingSkillTurns.values()].filter((candidate) =>
+        matchesPendingSkillInvocation(candidate, invocation, definition),
+      );
+      if (matchingPending.length === 1) pending = matchingPending[0];
+      else if (this.pendingSkillTurns.size > 0) {
+        const message = 'Another Skill transaction is pending with a different invocation identity.';
+        this.status = 'error';
+        this.lastError = { code: 'provider_error', message, retryable: false };
+        yield this.createStateChangedEvent();
+        return { status: 'rejected', message };
+      }
+    }
+    const transactionId = pending?.invocation.skillRunId ?? invocation.skillRunId;
 
     try {
       this.skillSessionRuntime?.beginExplicitChild({
-        skillRunId: invocation.skillRunId,
+        skillRunId: transactionId,
         name: definition.name,
         packageHash: definition.packageHash,
       });
@@ -535,13 +550,13 @@ export class ChatSessionController {
     const endExplicitChild = (): void => {
       if (explicitChildEnded) return;
       explicitChildEnded = true;
-      this.skillSessionRuntime?.endExplicitChild(invocation.skillRunId);
+      this.skillSessionRuntime?.endExplicitChild(transactionId);
     };
 
     const abortController = new AbortController();
     const signal =
       options.signal === undefined ? abortController.signal : AbortSignal.any([options.signal, abortController.signal]);
-    const runId = invocation.skillRunId;
+    const runId = transactionId;
     this.activeRunId = runId;
     this.activeAbortController = abortController;
     this.acceptingSteers = true;
@@ -639,7 +654,7 @@ export class ChatSessionController {
 
       const commitStatus = await this.commitPendingSkillTurn(pending);
       if (commitStatus === 'committed') {
-        this.pendingSkillTurns.delete(invocation.skillRunId);
+        this.pendingSkillTurns.delete(pending.invocation.skillRunId);
         this.publishPendingSkillTurn(pending);
         endExplicitChild();
         yield this.createStateChangedEvent();
@@ -1389,9 +1404,9 @@ function skillResultSummary(name: string, result: SkillRunControllerResult): str
     case 'completed':
       return result.summary;
     case 'failed':
-      return `Skill ${name} failed: ${result.message}`;
+      return `Skill ${name} failed: ${result.message} ${SKILL_SIDE_EFFECTS_NOTICE}`;
     case 'stopped':
-      return `Skill ${name} stopped: ${result.reason}`;
+      return `Skill ${name} stopped: ${result.reason} ${SKILL_SIDE_EFFECTS_NOTICE}`;
   }
 }
 
@@ -1411,11 +1426,26 @@ function matchesPendingSkillTurn(
 ): boolean {
   return (
     pending.invocation.skillRunId === invocation.skillRunId &&
+    matchesPendingSkillInvocation(pending, invocation, definition)
+  );
+}
+
+function matchesPendingSkillInvocation(
+  pending: PendingSkillTurn,
+  invocation: SkillInvocation,
+  definition: SkillDefinition,
+): boolean {
+  return (
     pending.invocation.name === invocation.name &&
     pending.invocation.sourceId === invocation.sourceId &&
     pending.invocation.packageHash === invocation.packageHash &&
     pending.invocation.providerContent === invocation.providerContent &&
     pending.invocation.uiText === invocation.uiText &&
+    pending.invocation.rawArguments === invocation.rawArguments &&
+    pending.invocation.trigger === invocation.trigger &&
+    pending.invocation.parentRunId === invocation.parentRunId &&
+    pending.invocation.argv.length === invocation.argv.length &&
+    pending.invocation.argv.every((argument, index) => argument === invocation.argv[index]) &&
     pending.definitionSourceId === definition.source.sourceId &&
     pending.definitionPackageHash === definition.packageHash
   );

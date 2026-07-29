@@ -287,6 +287,33 @@ describe('SkillPackageReader', () => {
     expect(normalizeSkillResourcePath(path)).toMatchObject({ ok: false, error: { code } });
   });
 
+  it('隔离包含资源 API 不接受的控制字符文件名的整个 package', async () => {
+    const { root, packageDirectory } = await createPackage();
+    await writeFile(join(packageDirectory, `control-${String.fromCharCode(0x7f)}.txt`), 'unsafe');
+
+    const result = await readSample(new SkillPackageReader(), root);
+
+    expect(result).toMatchObject({
+      ok: false,
+      diagnostics: [expect.objectContaining({ code: 'unsafe_package_entry' })],
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    '隔离包含反斜杠文件名的整个 package',
+    async () => {
+      const { root, packageDirectory } = await createPackage();
+      await writeFile(join(packageDirectory, 'back\\slash.txt'), 'unsafe');
+
+      const result = await readSample(new SkillPackageReader(), root);
+
+      expect(result).toMatchObject({
+        ok: false,
+        diagnostics: [expect.objectContaining({ code: 'unsafe_package_entry' })],
+      });
+    },
+  );
+
   it('returns typed errors for unknown and directory resources', async () => {
     const { root, packageDirectory } = await createPackage();
     await mkdir(join(packageDirectory, 'references'));

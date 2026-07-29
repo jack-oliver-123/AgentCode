@@ -16,7 +16,7 @@ import {
   type RunActiveSkillSnapshot,
 } from '../../../src/app/skills/RunSkillSnapshot.js';
 import type { SkillCatalogSnapshot, SkillDefinition } from '../../../src/app/skills/types.js';
-import type { ProviderEvent } from '../../../src/providers/types.js';
+import type { ProviderEvent, ProviderTextMessage } from '../../../src/providers/types.js';
 import { ArchiveIoUncertainError } from '../../../src/session/SessionArchive.js';
 import { createStaticRegistry } from '../../../src/tools/registry.js';
 import type {
@@ -146,6 +146,7 @@ function makeSkillHarness(
     signalController?: AbortController;
     streamActivationEvent?: boolean;
     readSkillResourceResult?: ToolExecutionResult;
+    activationContinuationMessages?: readonly ProviderTextMessage[];
   } = {},
 ) {
   const activeShared: RunActiveSkillSnapshot[] = [];
@@ -204,7 +205,10 @@ function makeSkillHarness(
         toolName: call.name,
         data: { name: call.input.name, execution: definition.execution },
         meta: { durationMs: 0, timedOut: false },
-      };
+        ...(options.activationContinuationMessages === undefined
+          ? {}
+          : { continuationMessages: options.activationContinuationMessages }),
+      } as ToolExecutionResult & { readonly continuationMessages?: readonly ProviderTextMessage[] };
     },
     readSkillResource: async function* (call) {
       if (options.readSkillResourceResult !== undefined) {
@@ -820,6 +824,35 @@ describe('runAgentLoop - dynamic Skill environment and activation barrier', () =
       'activate_skill',
       'read_skill_resource',
     ]);
+  });
+
+  it('injects an internal Skill binding after the paired tool result without serializing it as tool data', async () => {
+    const provider = new FakeProvider([
+      [fixedToolCall('activate-1', 'activate_skill', '{"name":"commit"}'), complete('tool_calls')],
+      [delta('done'), complete('stop')],
+    ]);
+    const binding: ProviderTextMessage = {
+      role: 'user',
+      content: '<skill-invocation-binding>current request</skill-invocation-binding>',
+      provenance: 'skill-invocation',
+      uiText: 'Skill commit',
+    };
+    const harness = makeSkillHarness(provider, [makeSkill('commit', 'shared')], {
+      activationContinuationMessages: [binding],
+    });
+
+    const events = await collectEvents(runAgentLoop(makeInput(), harness.deps));
+    const messages = provider.requests[1]?.messages ?? [];
+    const pairedResult = messages.find((message) => message.role === 'tool');
+
+    expect(messages.at(-1)).toEqual(binding);
+    expect(messages.map(({ role }) => role)).toEqual(['user', 'assistant', 'tool', 'user']);
+    expect(pairedResult?.content).not.toContain('skill-invocation-binding');
+    const resultEvent = events.find((event) => event.type === 'tool_call.result');
+    expect(resultEvent).toMatchObject({
+      result: { ok: true, data: { name: 'commit', execution: 'shared' } },
+    });
+    expect(JSON.stringify(resultEvent)).not.toContain('skill-invocation-binding');
   });
 
   it('executes multiple shared activations serially in model order', async () => {
