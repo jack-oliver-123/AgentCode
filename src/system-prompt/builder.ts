@@ -1,5 +1,13 @@
 import { defaultRegistry } from './registry.js';
-import type { SystemPromptBuildInput, SystemPromptBuildOutput, SystemPromptModule } from './types.js';
+import type {
+  PromptTokenEstimator,
+  SystemPromptBuildInput,
+  SystemPromptBuildOutput,
+  SystemPromptModule,
+} from './types.js';
+
+const SKILL_CATALOG_MODULE_ID = 'skill-catalog';
+const ACTIVE_SKILLS_MODULE_ID = 'active-skills';
 
 /**
  * 构建系统提示（system + reminder）。
@@ -12,7 +20,7 @@ export function buildSystemPrompt(
   input: SystemPromptBuildInput,
   registry?: SystemPromptModule[],
 ): SystemPromptBuildOutput {
-  const modules = registry ?? defaultRegistry;
+  const modules = withDynamicSkillModules(registry ?? defaultRegistry, input);
 
   // system 构建
   const disabledSet = new Set((input.disabled ?? []).filter(Boolean));
@@ -56,5 +64,46 @@ export function buildSystemPrompt(
 
   const reminder = parts.join('\n');
 
-  return { system, reminder };
+  return {
+    system,
+    reminder,
+    estimatedSystemTokens: estimatePromptTokens(system, input.tokenEstimator),
+  };
+}
+
+export function estimatePromptTokens(
+  content: string,
+  estimator: PromptTokenEstimator = defaultPromptTokenEstimator,
+): number {
+  const estimated = estimator(content);
+  if (!Number.isSafeInteger(estimated) || estimated < 0) {
+    throw new RangeError('Prompt token estimator must return a non-negative safe integer.');
+  }
+  return estimated;
+}
+
+function defaultPromptTokenEstimator(content: string): number {
+  return Math.ceil(content.length / 4);
+}
+
+function withDynamicSkillModules(
+  modules: readonly SystemPromptModule[],
+  input: SystemPromptBuildInput,
+): SystemPromptModule[] {
+  const withoutReservedModules = modules.filter(
+    ({ id }) => id !== SKILL_CATALOG_MODULE_ID && id !== ACTIVE_SKILLS_MODULE_ID,
+  );
+  return [
+    ...withoutReservedModules,
+    {
+      id: SKILL_CATALOG_MODULE_ID,
+      order: 220,
+      content: input.skills?.catalog ?? '',
+    },
+    {
+      id: ACTIVE_SKILLS_MODULE_ID,
+      order: 230,
+      content: input.skills?.active ?? '',
+    },
+  ];
 }

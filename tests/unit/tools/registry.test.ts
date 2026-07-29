@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { createDefaultToolRegistry } from '../../../src/tools/registry.js';
+import { createDefaultToolRegistry, createStaticRegistry } from '../../../src/tools/registry.js';
+import type { ToolDefinition } from '../../../src/tools/types.js';
 
 const EXPECTED_TOOL_SCHEMAS = {
   read_file: {
@@ -74,4 +75,29 @@ describe('createDefaultToolRegistry', () => {
       expect(Object.keys(declaration.inputSchema.properties)).toEqual(expectedSchema.properties);
     }
   });
+
+  it('rejects duplicate and reserved ordinary tool names', () => {
+    const tool = createMinimalTool('duplicate');
+
+    expect(() => createStaticRegistry([tool, tool])).toThrow(/duplicate tool name/i);
+    expect(() => createStaticRegistry([createMinimalTool('activate_skill')])).toThrow(
+      /reserved control tool name/i,
+    );
+  });
 });
+
+function createMinimalTool(name: string): ToolDefinition {
+  return {
+    name,
+    description: name,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    risk: 'read',
+    validate: (input) => ({ ok: true, value: input }),
+    execute: async () => ({
+      ok: true,
+      toolName: name,
+      data: null,
+      meta: { durationMs: 0, timedOut: false },
+    }),
+  };
+}

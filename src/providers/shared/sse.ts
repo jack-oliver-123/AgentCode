@@ -25,7 +25,7 @@ export async function* readSseStream(
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   const abortReader = () => {
-    void reader.cancel();
+    void reader.cancel().catch(() => undefined);
   };
 
   if (options.signal?.aborted === true) {

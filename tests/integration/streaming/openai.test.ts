@@ -66,6 +66,37 @@ describe('OpenAIProvider', () => {
     }
   });
 
+  it('strips Skill provenance and uiText from the OpenAI wire payload', async () => {
+    const server = await createMockSseServer({
+      chunks: ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'],
+    });
+    try {
+      const provider = new OpenAIProvider({ config: createOpenAIConfig({ baseUrl: `${server.url}/v1` }) });
+      await collectProviderEvents(
+        provider.stream({
+          model: 'gpt-4.1',
+          messages: [
+            {
+              role: 'user',
+              content: '<skill-invocation>bound arguments</skill-invocation>',
+              provenance: 'skill-invocation',
+              uiText: '/skill test --fast',
+            },
+            { role: 'assistant', content: 'done', provenance: 'skill-result', uiText: 'done' },
+          ],
+          thinking: { enabled: false },
+        }),
+      );
+
+      expect(JSON.parse(server.requests[0]?.body ?? '{}').messages).toEqual([
+        { role: 'user', content: '<skill-invocation>bound arguments</skill-invocation>' },
+        { role: 'assistant', content: 'done' },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('maps tool declarations and tool choice to OpenAI-compatible request bodies', async () => {
     const server = await createMockSseServer({
       chunks: ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'],
@@ -670,6 +701,42 @@ describe('OpenAIProvider', () => {
     } finally {
       await server.close();
     }
+  });
+
+  it('cancels the response reader when the transport does not bind its body to the request signal', async () => {
+    const abortController = new AbortController();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}\n\n'),
+        );
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const provider = new OpenAIProvider({
+      config: createOpenAIConfig({ request: { timeoutMs: 50, headers: {} } }),
+      fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+    });
+    const iterator = provider
+      .stream({
+        model: 'gpt-4.1',
+        messages: [{ role: 'user', content: 'Hello' }],
+        thinking: { enabled: false },
+        signal: abortController.signal,
+      })
+      [Symbol.asyncIterator]();
+
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'response.start' } });
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'content.delta', delta: 'partial' } });
+    abortController.abort();
+
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'response.error', error: { code: 'network_error', retryable: false } },
+    });
+    expect(cancelled).toBe(true);
   });
 
   it('emits a retryable network error when the event stream stalls', async () => {

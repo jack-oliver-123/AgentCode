@@ -1,17 +1,117 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it, vi } from 'vitest';
 
-import type { AgentConfig } from '../../../src/config/schema.js';
+import { createControlToolPort } from '../../../src/agent/ControlToolPort.internal.js';
+import type { SkillRunEvent } from '../../../src/agent/types.js';
 import { PermissionManager } from '../../../src/app/permissions/PermissionManager.js';
+import type {
+  SkillRunControllerPort,
+  SkillRunControllerRequest,
+  SkillRunControllerResult,
+} from '../../../src/app/skills/SkillRunController.js';
+import {
+  type SkillSessionRuntimePort,
+  SkillSessionTransitionError,
+} from '../../../src/app/skills/SkillSessionRuntime.js';
+import type { SkillDefinition, SkillInvocation } from '../../../src/app/skills/types.js';
+import type { AgentConfig } from '../../../src/config/schema.js';
 import type { ChatModelProvider, ProviderEvent, ProviderRequest } from '../../../src/providers/types.js';
 import {
   ChatSessionController,
   type ChatSessionControllerOptions,
 } from '../../../src/session/ChatSessionController.js';
+import {
+  ArchiveIoUncertainError,
+  SessionArchive,
+  type SessionArchivePort,
+  type SkillTurnEnvelopeInput,
+} from '../../../src/session/SessionArchive.js';
+import { loadSession } from '../../../src/session/SessionRestore.js';
 import type { ChatSessionState } from '../../../src/session/types.js';
 import type { ToolDefinition, ToolExecutionContext, ToolRegistry } from '../../../src/tools/types.js';
 import { FakeProvider } from '../../helpers/FakeProvider.js';
 
 describe('ChatSessionController', () => {
+  it('在输入进入 transcript 前准备 Skill run，并用 pinned runtime environment 发起 Provider 请求', async () => {
+    const beginTopLevelRun = vi.fn(async () => ({}));
+    const endTopLevelRun = vi.fn();
+    const resolveEnvironment = vi.fn(({ runId, iteration, model }) => ({
+      runSnapshotId: runId,
+      iteration,
+      model,
+      system: 'dynamic skill system',
+      ordinaryToolRegistry: createEmptyTestRegistry(),
+      providerDeclarations: [],
+      skillExecutionModes: new Map(),
+    }));
+    const skillSessionRuntime = {
+      snapshot: { sessionId: 'session-1', activeShared: [], lastUsedOrder: 0, generation: 0 },
+      assertExecutionReady: vi.fn(),
+      beginTopLevelRun,
+      endTopLevelRun,
+      resolveEnvironment,
+    };
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'done' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const controller = createController(
+      provider,
+      {},
+      {
+        skillSessionRuntime: skillSessionRuntime as unknown as SkillSessionRuntimePort,
+      },
+    );
+
+    const states = await collectStates(controller.submitUserText('use skills'));
+
+    expect(beginTopLevelRun).toHaveBeenCalledOnce();
+    expect(beginTopLevelRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: 'run-1',
+        mode: 'default',
+        modelContextTokens: expect.any(Number),
+      }),
+    );
+    expect(resolveEnvironment).toHaveBeenCalledWith(expect.objectContaining({ runId: 'run-1', iteration: 1 }));
+    expect(provider.requests[0]?.system).toBe('dynamic skill system');
+    expect(states.at(-1)?.status).toBe('idle');
+    expect(endTopLevelRun).toHaveBeenCalledWith('run-1');
+  });
+
+  it('Skill catalog reconcile 未提交时保留用户输入且不启动 Provider', async () => {
+    const provider = new FakeProvider([{ type: 'response.complete' }]);
+    const skillSessionRuntime = {
+      snapshot: { sessionId: 'session-1', activeShared: [], lastUsedOrder: 0, generation: 0 },
+      assertExecutionReady: vi.fn(),
+      beginTopLevelRun: vi.fn(async () => {
+        throw new SkillSessionTransitionError('Skill catalog reconciliation was not committed.');
+      }),
+      endTopLevelRun: vi.fn(),
+      resolveEnvironment: vi.fn(),
+    };
+    const controller = createController(
+      provider,
+      {},
+      {
+        skillSessionRuntime: skillSessionRuntime as unknown as SkillSessionRuntimePort,
+      },
+    );
+
+    const states = await collectStates(controller.submitUserText('do not consume'));
+
+    expect(states).toHaveLength(1);
+    expect(states[0]).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'skill_persistence_not_committed', retryable: true },
+    });
+    expect(provider.requests).toEqual([]);
+  });
+
   it('submits user text, streams assistant draft, and commits assistant only on completion', async () => {
     const provider = new FakeProvider([
       { type: 'response.start' },
@@ -114,15 +214,21 @@ describe('ChatSessionController', () => {
       { type: 'content.delta', delta: 'Plan answer' },
       { type: 'response.complete', finishReason: 'stop' },
     ]);
-    const controller = createController(provider, {}, {
-      agentMode: 'plan',
-      toolRegistry: createTestToolRegistry(),
-    });
+    const controller = createController(
+      provider,
+      {},
+      {
+        agentMode: 'plan',
+        toolRegistry: createTestToolRegistry(),
+      },
+    );
 
     expect(controller.getState().mode).toBe('plan');
     await collectStates(controller.submitUserText('Inspect the project'));
 
-    expect(provider.requests[0]?.tools).toEqual([{ name: 'test_tool', description: expect.any(String), inputSchema: expect.any(Object) }]);
+    expect(provider.requests[0]?.tools).toEqual([
+      { name: 'test_tool', description: expect.any(String), inputSchema: expect.any(Object) },
+    ]);
   });
 
   it('Agent mode 在 plan/default 间切换，普通提交不再解析 /do', async () => {
@@ -638,9 +744,7 @@ function createRegistryForTool(tool: ToolDefinition): ToolRegistry {
   return {
     list: () => [tool],
     get: (name) => (name === tool.name ? tool : undefined),
-    getProviderDeclarations: () => [
-      { name: tool.name, description: tool.description, inputSchema: tool.inputSchema },
-    ],
+    getProviderDeclarations: () => [{ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }],
     filterByRisk: (allowedRisks) =>
       allowedRisks.includes(tool.risk) ? createRegistryForTool(tool) : createEmptyTestRegistry(),
   };
@@ -667,7 +771,7 @@ function createController(
     createId: (prefix) => `${prefix}-${++idCounter}`,
     now: () => 1234,
     cwd: process.cwd(),
-    buildSystemPrompt: () => ({ system: '', reminder: '' }),
+    buildSystemPrompt: () => ({ system: '', reminder: '', estimatedSystemTokens: 0 }),
     permissionMode: 'yolo',
     ...controllerOptions,
   });
@@ -753,10 +857,14 @@ describe('ChatSessionController - ContextManager 集成', () => {
         { type: 'response.complete', finishReason: 'stop' },
       ],
     ]);
-    const controller = createController(provider, {}, {
-      contextManager: mockContextManager,
-      toolRegistry: createTestToolRegistry(),
-    });
+    const controller = createController(
+      provider,
+      {},
+      {
+        contextManager: mockContextManager,
+        toolRegistry: createTestToolRegistry(),
+      },
+    );
 
     await collectStates(controller.submitUserText('Hello'));
 
@@ -810,18 +918,9 @@ describe('ChatSessionController - ContextManager 集成', () => {
     });
 
     const provider = new FakeProvider([
-      [
-        { type: 'content.delta', delta: 'First reply' },
-        { type: 'response.complete' },
-      ],
-      [
-        { type: 'content.delta', delta: 'Second reply' },
-        { type: 'response.complete' },
-      ],
-      [
-        { type: 'content.delta', delta: 'Third reply' },
-        { type: 'response.complete' },
-      ],
+      [{ type: 'content.delta', delta: 'First reply' }, { type: 'response.complete' }],
+      [{ type: 'content.delta', delta: 'Second reply' }, { type: 'response.complete' }],
+      [{ type: 'content.delta', delta: 'Third reply' }, { type: 'response.complete' }],
     ]);
     const originalStream = provider.stream.bind(provider);
     (provider as any).stream = async function* (req: any) {
@@ -835,9 +934,15 @@ describe('ChatSessionController - ContextManager 集成', () => {
     await collectStates(controller.submitUserText('Third question'));
 
     expect(callOrder).toEqual([
-      'offload', 'compact', 'agentloop',
-      'offload', 'compact', 'agentloop',
-      'offload', 'compact', 'agentloop',
+      'offload',
+      'compact',
+      'agentloop',
+      'offload',
+      'compact',
+      'agentloop',
+      'offload',
+      'compact',
+      'agentloop',
     ]);
     expect(compactCalls).toEqual([
       { trigger: 'auto', originalUserMessages: ['First question'] },
@@ -868,6 +973,321 @@ describe('ChatSessionController - ContextManager 集成', () => {
     expect(compactCalls).toEqual([{ trigger: 'manual', originalUserMessages: [] }]);
     expect(states.at(-1)).toMatchObject({ messages: [], notice: '上下文已压缩' });
     expect(provider.requests).toHaveLength(0);
+  });
+
+  it('keeps shared Skill UI text separate from Provider and archive binding content', async () => {
+    const sessionArchive = {
+      append: vi.fn(async () => undefined),
+      appendActivity: vi.fn(async () => ({ status: 'committed' as const })),
+    };
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'done' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const controller = createController(provider, {}, { sessionArchive });
+
+    const states = await collectStates(
+      controller.submitUserText('bound shared invocation', {
+        uiText: '/commit message',
+        provenance: 'skill-invocation',
+      }),
+    );
+
+    expect(states[0]).toMatchObject({
+      messages: [{ role: 'user', parts: [{ type: 'text', text: '/commit message' }] }],
+    });
+    expect(provider.requests[0]?.messages.at(-1)).toEqual({
+      role: 'user',
+      content: 'bound shared invocation',
+      provenance: 'skill-invocation',
+      uiText: '/commit message',
+    });
+    expect(sessionArchive.append).toHaveBeenCalledWith([
+      {
+        role: 'user',
+        content: 'bound shared invocation',
+        provenance: 'skill-invocation',
+        uiText: '/commit message',
+      },
+      { role: 'assistant', content: 'done' },
+    ]);
+  });
+
+  it.each([
+    ['skill.run.completed', 'skill.run.completed'],
+    ['skill.run.failed', 'skill.run.failed'],
+    ['skill.run.stopped', 'skill.run.stopped'],
+  ] as const)(
+    'publishes committed model child lifecycle activity for %s in the current process',
+    async (terminalType, expectedEvent) => {
+      const sourceId = 'project-agentcode:test:test';
+      const packageHash = 'a'.repeat(64);
+      const startedActivity = {
+        type: 'skill.run.started' as const,
+        recordId: `model-child-started-${terminalType}`,
+        name: 'test',
+        sourceId,
+        packageHash,
+        skillRunId: 'model-child-1',
+        childArchiveRef: 'archive/model-child-1.jsonl',
+        createdAt: 10,
+      };
+      const terminalActivity =
+        terminalType === 'skill.run.completed'
+          ? {
+              type: terminalType,
+              recordId: `model-child-terminal-${terminalType}`,
+              name: 'test',
+              sourceId,
+              packageHash,
+              skillRunId: 'model-child-1',
+              childArchiveRef: 'archive/model-child-1.jsonl',
+              summary: 'child summary',
+              fallback: false,
+              createdAt: 11,
+            }
+          : {
+              type: terminalType,
+              recordId: `model-child-terminal-${terminalType}`,
+              name: 'test',
+              sourceId,
+              packageHash,
+              skillRunId: 'model-child-1',
+              childArchiveRef: 'archive/model-child-1.jsonl',
+              reason: terminalType === 'skill.run.failed' ? 'child failed' : 'child stopped',
+              createdAt: 11,
+            };
+      const controlToolPort = createControlToolPort({
+        activateSkill: async function* (call) {
+          yield {
+            type: 'skill.run.started' as const,
+            skillRunId: 'model-child-1',
+            name: 'test',
+            packageHash,
+            activity: startedActivity,
+          };
+          if (terminalType === 'skill.run.completed') {
+            yield {
+              type: terminalType,
+              skillRunId: 'model-child-1',
+              name: 'test',
+              summary: 'child summary',
+              fallback: false,
+              activity: terminalActivity,
+            };
+          } else if (terminalType === 'skill.run.failed') {
+            yield {
+              type: terminalType,
+              skillRunId: 'model-child-1',
+              name: 'test',
+              code: 'provider_error',
+              message: 'child failed',
+              activity: terminalActivity,
+            };
+          } else {
+            yield {
+              type: terminalType,
+              skillRunId: 'model-child-1',
+              name: 'test',
+              reason: 'child stopped',
+              activity: terminalActivity,
+            };
+          }
+          return {
+            ok: true as const,
+            toolName: call.name,
+            data: { name: 'test' },
+            meta: { durationMs: 0, timedOut: false },
+          };
+        },
+        readSkillResource: async function* (call) {
+          return {
+            ok: true as const,
+            toolName: call.name,
+            data: call.input,
+            meta: { durationMs: 0, timedOut: false },
+          };
+        },
+      });
+      const skillSessionRuntime = {
+        snapshot: { sessionId: 'session-1', activeShared: [], lastUsedOrder: 0, generation: 0 },
+        assertExecutionReady: vi.fn(),
+        beginTopLevelRun: vi.fn(async () => ({})),
+        endTopLevelRun: vi.fn(),
+        beginExplicitChild: vi.fn(),
+        endExplicitChild: vi.fn(),
+        resolveEnvironment: vi.fn(({ runId, iteration, model }) => ({
+          runSnapshotId: runId,
+          iteration,
+          model,
+          ordinaryToolRegistry: createEmptyTestRegistry(),
+          controlToolPort,
+          providerDeclarations: controlToolPort.getProviderDeclarations(),
+          skillExecutionModes: new Map([['test', 'isolated' as const]]),
+        })),
+      };
+      const provider = new FakeProvider([
+        [
+          {
+            type: 'tool.call',
+            call: { id: 'activate-child', name: 'activate_skill', argumentsText: '{"name":"test"}' },
+          },
+          { type: 'response.complete', finishReason: 'tool_calls' },
+        ],
+        [
+          { type: 'content.delta', delta: 'parent done' },
+          { type: 'response.complete', finishReason: 'stop' },
+        ],
+      ]);
+      const controller = createController(
+        provider,
+        {},
+        {
+          skillSessionRuntime: skillSessionRuntime as unknown as SkillSessionRuntimePort,
+        },
+      );
+
+      const states = await collectStates(controller.submitUserText('run child'));
+
+      expect(
+        states.at(-1)?.activities?.map((activity) => (activity.type === 'skill' ? activity.event : activity.type)),
+      ).toEqual(['skill.run.started', expectedEvent]);
+    },
+  );
+
+  it('archive_io_uncertain 在任何自动压缩或 Provider 前拒绝新 turn，并保留输入给调用方重试', async () => {
+    const offloadToolResults = vi.fn(async () => undefined);
+    const compact = vi.fn(async () => ({
+      outcome: 'skipped' as const,
+      reason: 'below_threshold' as const,
+      attempts: 0,
+    }));
+    const contextManager = createContextManagerMock({ offloadToolResults, compact });
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'must not run' },
+      { type: 'response.complete' },
+    ]);
+    const sessionArchive = {
+      append: vi.fn(async () => undefined),
+      assertReady: vi.fn(() => {
+        throw new ArchiveIoUncertainError();
+      }),
+    };
+    const controller = createController(provider, {}, { contextManager, sessionArchive });
+
+    const states = await collectStates(controller.submitUserText('preserve this input'));
+
+    expect(states).toHaveLength(1);
+    expect(states[0]).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'archive_io_uncertain', retryable: false },
+    });
+    expect(provider.requests).toEqual([]);
+    expect(offloadToolResults).not.toHaveBeenCalled();
+    expect(compact).not.toHaveBeenCalled();
+    expect(sessionArchive.append).not.toHaveBeenCalled();
+  });
+
+  it('archive_io_uncertain 在手动压缩依赖启动前失败并返回 typed error', async () => {
+    const offloadToolResults = vi.fn(async () => undefined);
+    const compact = vi.fn(async () => ({ outcome: 'compacted' as const, level: 'normal' as const, attempts: 1 }));
+    const contextManager = createContextManagerMock({ offloadToolResults, compact });
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        contextManager,
+        sessionArchive: {
+          append: vi.fn(async () => undefined),
+          assertReady: () => {
+            throw new ArchiveIoUncertainError();
+          },
+        },
+      },
+    );
+
+    const states = await collectStates(controller.compactContext());
+
+    expect(states).toHaveLength(1);
+    expect(states[0]).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'archive_io_uncertain', retryable: false },
+    });
+    expect(offloadToolResults).not.toHaveBeenCalled();
+    expect(compact).not.toHaveBeenCalled();
+  });
+
+  it('手动压缩进入 busy 后 archive 变为 uncertain 时停止后续依赖并发布 typed error', async () => {
+    let blocked = false;
+    const compact = vi.fn(async () => ({ outcome: 'compacted' as const, level: 'normal' as const, attempts: 1 }));
+    const contextManager = createContextManagerMock({
+      offloadToolResults: async (_messages, _signal, assertCanExecute) => {
+        blocked = true;
+        assertCanExecute?.();
+      },
+      compact,
+    });
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        contextManager,
+        sessionArchive: {
+          append: vi.fn(async () => undefined),
+          assertReady: () => {
+            if (blocked) throw new ArchiveIoUncertainError();
+          },
+        },
+      },
+    );
+
+    const states = await collectStates(controller.compactContext());
+
+    expect(states.map((state) => state.status)).toEqual(['streaming', 'error']);
+    expect(states.at(-1)).toMatchObject({ lastError: { code: 'archive_io_uncertain' } });
+    expect(compact).not.toHaveBeenCalled();
+  });
+
+  it('自动压缩等待期间 archive 变为 uncertain 时不启动 Provider，并保留已接受的用户消息', async () => {
+    let blocked = false;
+    const compact = vi.fn(async () => ({
+      outcome: 'skipped' as const,
+      reason: 'below_threshold' as const,
+      attempts: 0,
+    }));
+    const contextManager = createContextManagerMock({
+      offloadToolResults: async (_messages, _signal, assertCanExecute) => {
+        blocked = true;
+        assertCanExecute?.();
+      },
+      compact,
+    });
+    const provider = new FakeProvider([{ type: 'response.complete' }]);
+    const controller = createController(
+      provider,
+      {},
+      {
+        contextManager,
+        sessionArchive: {
+          append: vi.fn(async () => undefined),
+          assertReady: () => {
+            if (blocked) throw new ArchiveIoUncertainError();
+          },
+        },
+      },
+    );
+
+    const states = await collectStates(controller.submitUserText('已接受但不能丢失'));
+
+    expect(states.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [{ role: 'user', parts: [{ type: 'text', text: '已接受但不能丢失' }] }],
+      lastError: { code: 'archive_io_uncertain' },
+    });
+    expect(provider.requests).toEqual([]);
+    expect(compact).not.toHaveBeenCalled();
   });
 
   it.each(['offload', 'compact'] as const)(
@@ -977,75 +1397,72 @@ describe('ChatSessionController - ContextManager 集成', () => {
   it.each([
     { label: 'success', rejects: false, notice: '上下文已压缩' },
     { label: 'dependency reject', rejects: true, notice: '上下文压缩失败，请稍后重试' },
-  ] as const)(
-    '/compact $label 后恢复进入命令前的 error 状态与原始 lastError',
-    async ({ rejects, notice }) => {
-      const compactStarted = createDeferred<void>();
-      const compactResult = createDeferred<unknown>();
-      let appendedCallCount = 0;
-      const mockContextManager = createContextManagerMock({
-        onMessagesAppended: () => {
-          appendedCallCount++;
-        },
-        compact: async (_messages, request) => {
-          if (request.trigger === 'auto') {
-            return { outcome: 'skipped', reason: 'below_threshold', attempts: 0 };
-          }
-          compactStarted.resolve();
-          return compactResult.promise;
-        },
-      });
-      const provider = new FakeProvider([
-        {
-          type: 'response.error',
-          error: {
-            code: 'provider_error',
-            message: 'original turn failed',
-            retryable: false,
-          },
-        },
-      ]);
-      const controller = createController(provider, {}, { contextManager: mockContextManager });
-      await collectStates(controller.submitUserText('failed turn'));
-      const previousState = controller.getState();
-
-      expect(previousState).toMatchObject({
-        status: 'error',
-        lastError: {
+  ] as const)('/compact $label 后恢复进入命令前的 error 状态与原始 lastError', async ({ rejects, notice }) => {
+    const compactStarted = createDeferred<void>();
+    const compactResult = createDeferred<unknown>();
+    let appendedCallCount = 0;
+    const mockContextManager = createContextManagerMock({
+      onMessagesAppended: () => {
+        appendedCallCount++;
+      },
+      compact: async (_messages, request) => {
+        if (request.trigger === 'auto') {
+          return { outcome: 'skipped', reason: 'below_threshold', attempts: 0 };
+        }
+        compactStarted.resolve();
+        return compactResult.promise;
+      },
+    });
+    const provider = new FakeProvider([
+      {
+        type: 'response.error',
+        error: {
           code: 'provider_error',
           message: 'original turn failed',
           retryable: false,
         },
-      });
-      expect(appendedCallCount).toBe(1);
+      },
+    ]);
+    const controller = createController(provider, {}, { contextManager: mockContextManager });
+    await collectStates(controller.submitUserText('failed turn'));
+    const previousState = controller.getState();
 
-      const manualIterator = controller.compactContext()[Symbol.asyncIterator]();
-      const busyEvent = await manualIterator.next();
-      expect(busyEvent.value?.state).toMatchObject({
-        status: 'streaming',
-        lastError: previousState.lastError,
-      });
+    expect(previousState).toMatchObject({
+      status: 'error',
+      lastError: {
+        code: 'provider_error',
+        message: 'original turn failed',
+        retryable: false,
+      },
+    });
+    expect(appendedCallCount).toBe(1);
 
-      const finalEventPromise = manualIterator.next();
-      await compactStarted.promise;
-      await collectStates(controller.submitUserText('blocked while compacting'));
-      if (rejects) {
-        compactResult.reject(new Error('manual compact failed'));
-      } else {
-        compactResult.resolve({ outcome: 'compacted', level: 'normal', attempts: 1 });
-      }
-      const finalEvent = await finalEventPromise;
+    const manualIterator = controller.compactContext()[Symbol.asyncIterator]();
+    const busyEvent = await manualIterator.next();
+    expect(busyEvent.value?.state).toMatchObject({
+      status: 'streaming',
+      lastError: previousState.lastError,
+    });
 
-      expect(finalEvent.value?.state.status).toBe('error');
-      expect(finalEvent.value?.state.lastError).toEqual(previousState.lastError);
-      expect(finalEvent.value?.state.notice).toBe(notice);
-      expect(controller.getState().status).toBe('error');
-      expect(controller.getState().lastError).toEqual(previousState.lastError);
-      expect(provider.requests).toHaveLength(1);
-      expect(appendedCallCount).toBe(1);
-      expect((await manualIterator.next()).done).toBe(true);
-    },
-  );
+    const finalEventPromise = manualIterator.next();
+    await compactStarted.promise;
+    await collectStates(controller.submitUserText('blocked while compacting'));
+    if (rejects) {
+      compactResult.reject(new Error('manual compact failed'));
+    } else {
+      compactResult.resolve({ outcome: 'compacted', level: 'normal', attempts: 1 });
+    }
+    const finalEvent = await finalEventPromise;
+
+    expect(finalEvent.value?.state.status).toBe('error');
+    expect(finalEvent.value?.state.lastError).toEqual(previousState.lastError);
+    expect(finalEvent.value?.state.notice).toBe(notice);
+    expect(controller.getState().status).toBe('error');
+    expect(controller.getState().lastError).toEqual(previousState.lastError);
+    expect(provider.requests).toHaveLength(1);
+    expect(appendedCallCount).toBe(1);
+    expect((await manualIterator.next()).done).toBe(true);
+  });
 
   it('/compact 首个 busy event 后提前 return 会恢复原 error 状态且不执行命令依赖', async () => {
     let offloadCallCount = 0;
@@ -1128,29 +1545,32 @@ describe('ChatSessionController - ContextManager 集成', () => {
     expect(states.at(-1)?.notice).toBe(notice);
   });
 
-  it.each(['/compact', '/compress'])('%s 直接提交时作为普通 user 文本进入 Provider，不触发 manual compact', async (text) => {
-    const compactCalls: CompactionRequestForTest[] = [];
-    const mockContextManager = createContextManagerMock({
-      compact: async (_messages, request) => {
-        compactCalls.push(request);
-        return { outcome: 'skipped', reason: 'below_threshold', attempts: 0 };
-      },
-    });
+  it.each(['/compact', '/compress'])(
+    '%s 直接提交时作为普通 user 文本进入 Provider，不触发 manual compact',
+    async (text) => {
+      const compactCalls: CompactionRequestForTest[] = [];
+      const mockContextManager = createContextManagerMock({
+        compact: async (_messages, request) => {
+          compactCalls.push(request);
+          return { outcome: 'skipped', reason: 'below_threshold', attempts: 0 };
+        },
+      });
 
-    const provider = new FakeProvider([
-      { type: 'content.delta', delta: 'ordinary reply' },
-      { type: 'response.complete' },
-    ]);
-    const controller = createController(provider, {}, { contextManager: mockContextManager });
-    const states = await collectStates(controller.submitUserText(text));
+      const provider = new FakeProvider([
+        { type: 'content.delta', delta: 'ordinary reply' },
+        { type: 'response.complete' },
+      ]);
+      const controller = createController(provider, {}, { contextManager: mockContextManager });
+      const states = await collectStates(controller.submitUserText(text));
 
-    expect(compactCalls).toEqual([{ trigger: 'auto', originalUserMessages: [text] }]);
-    expect(provider.requests[0]?.messages.at(-1)).toEqual({ role: 'user', content: text });
-    expect(states.at(-1)?.messages[0]).toMatchObject({
-      role: 'user',
-      parts: [{ type: 'text', text }],
-    });
-  });
+      expect(compactCalls).toEqual([{ trigger: 'auto', originalUserMessages: [text] }]);
+      expect(provider.requests[0]?.messages.at(-1)).toEqual({ role: 'user', content: text });
+      expect(states.at(-1)?.messages[0]).toMatchObject({
+        role: 'user',
+        parts: [{ type: 'text', text }],
+      });
+    },
+  );
 
   it('Steer 在工具完成后的下一模型边界注入，不新增 turn，并先写入会话 activity', async () => {
     const toolStarted = createDeferred<void>();
@@ -1176,15 +1596,16 @@ describe('ChatSessionController - ContextManager 集成', () => {
         { type: 'tool.call', call: { id: 'call-1', name: 'read_file', argumentsText: '{}' } },
         { type: 'response.complete' },
       ],
-      [
-        { type: 'content.delta', delta: 'final' },
-        { type: 'response.complete' },
-      ],
+      [{ type: 'content.delta', delta: 'final' }, { type: 'response.complete' }],
     ]);
-    const controller = createController(provider, {}, {
-      toolRegistry: createRegistryForTool(tool),
-      sessionArchive,
-    });
+    const controller = createController(
+      provider,
+      {},
+      {
+        toolRegistry: createRegistryForTool(tool),
+        sessionArchive,
+      },
+    );
     const statesPromise = collectStates(controller.submitUserText('initial task'));
     await toolStarted.promise;
     const turnIndexBeforeSteer = (controller as unknown as { turnIndex: number }).turnIndex;
@@ -1205,6 +1626,54 @@ describe('ChatSessionController - ContextManager 集成', () => {
     expect(states.at(-1)?.messages.filter((message) => message.role === 'user')).toHaveLength(1);
   });
 
+  it.each(['not_committed', 'uncertain'] as const)(
+    'Steer activity 返回 $status 时不发布 guidance 或内存 activity',
+    async (status) => {
+      const provider = new FakeProvider([{ type: 'content.delta', delta: 'final' }, { type: 'response.complete' }], {
+        holdBeforeEvents: true,
+      });
+      const sessionArchive = {
+        append: vi.fn(async () => undefined),
+        appendActivity: vi.fn(async () => ({ status })),
+        assertReady: vi.fn(() => undefined),
+      };
+      const controller = createController(provider, {}, { sessionArchive });
+      const statesPromise = collectStates(controller.submitUserText('initial task'));
+      await vi.waitFor(() => expect(provider.requests).toHaveLength(1));
+
+      await expect(controller.steer('must remain unaccepted')).resolves.toEqual({
+        accepted: false,
+        reason: 'persistence_failed',
+      });
+      expect(controller.getState().activities ?? []).toEqual([]);
+
+      provider.release();
+      await statesPromise;
+    },
+  );
+
+  it.each(['not_committed', 'uncertain'] as const)(
+    'Review activity 返回 $status 时拒绝发布 Review 结果',
+    async (status) => {
+      const controller = createController(
+        new FakeProvider([]),
+        {},
+        {
+          sessionArchive: {
+            append: vi.fn(async () => undefined),
+            appendActivity: vi.fn(async () => ({ status })),
+            assertReady: vi.fn(() => undefined),
+          },
+        },
+      );
+
+      await expect(controller.persistReviewResult('review-blocked', { summary: 'must not publish' })).rejects.toThrow(
+        /not committed|uncertain/i,
+      );
+      expect(controller.getState().activities ?? []).toEqual([]);
+    },
+  );
+
   it('rejects a Steer whose activity write finishes after the final consume boundary', async () => {
     const streamStarted = createDeferred<void>();
     const releaseProvider = createDeferred<void>();
@@ -1223,7 +1692,8 @@ describe('ChatSessionController - ContextManager 集成', () => {
     const sessionArchive = {
       append: vi.fn(() => archivePersisted.promise),
       appendActivity: vi.fn((activity: { type: string }) =>
-        activity.type === 'steer' ? steerPersisted.promise : Promise.resolve()),
+        activity.type === 'steer' ? steerPersisted.promise : Promise.resolve(),
+      ),
     };
     const controller = createController(provider, {}, { sessionArchive });
     const statesPromise = collectStates(controller.submitUserText('initial task'));
@@ -1299,15 +1769,10 @@ describe('ChatSessionController - ContextManager 集成', () => {
 
     expect(requests[0]?.signal?.aborted).toBe(true);
     expect(expireApprovals).toHaveBeenCalledWith(runId);
-    expect(sessionArchive.appendActivity).toHaveBeenCalledWith(
-      expect.objectContaining({ type: 'run.stopped', runId }),
-    );
+    expect(sessionArchive.appendActivity).toHaveBeenCalledWith(expect.objectContaining({ type: 'run.stopped', runId }));
     expect(states.at(-1)).toMatchObject({
       status: 'stopped',
-      messages: [
-        { role: 'user' },
-        { role: 'assistant', meta: { finishReason: 'stopped' } },
-      ],
+      messages: [{ role: 'user' }, { role: 'assistant', meta: { finishReason: 'stopped' } }],
     });
     expect(controller.getActiveRun()).toBeUndefined();
   });
@@ -1337,15 +1802,16 @@ describe('ChatSessionController - ContextManager 集成', () => {
         { type: 'tool.call', call: { id: 'write-1', name: 'write_file', argumentsText: '{}' } },
         { type: 'response.complete' },
       ],
-      [
-        { type: 'content.delta', delta: 'denied safely' },
-        { type: 'response.complete' },
-      ],
+      [{ type: 'content.delta', delta: 'denied safely' }, { type: 'response.complete' }],
     ]);
-    const controller = createController(provider, {}, {
-      toolRegistry: createRegistryForTool(tool),
-      permissionManager: manager,
-    });
+    const controller = createController(
+      provider,
+      {},
+      {
+        toolRegistry: createRegistryForTool(tool),
+        permissionManager: manager,
+      },
+    );
     const iterator = controller.submitUserText('write something')[Symbol.asyncIterator]();
     let event = await iterator.next();
     while (!event.done && event.value.state.draft?.activity.type !== 'tool') {
@@ -1360,16 +1826,17 @@ describe('ChatSessionController - ContextManager 集成', () => {
 
     expect(manager.snapshot().generation).toBe(1);
     expect(execute).not.toHaveBeenCalled();
-    expect(provider.requests[1]?.messages).toContainEqual(
-      expect.objectContaining({ role: 'tool', isError: true }),
-    );
+    expect(provider.requests[1]?.messages).toContainEqual(expect.objectContaining({ role: 'tool', isError: true }));
   });
 
   it('loop.failed 的上下文过长 notice 建议使用 /compact', async () => {
     const mockContextManager = createContextManagerMock();
 
     const provider = new FakeProvider([
-      { type: 'response.error', error: { code: 'provider_error', message: 'context length exceeded', retryable: false } },
+      {
+        type: 'response.error',
+        error: { code: 'provider_error', message: 'context length exceeded', retryable: false },
+      },
     ]);
     const controller = createController(provider, {}, { contextManager: mockContextManager });
     const states = await collectStates(controller.submitUserText('test'));
@@ -1445,6 +1912,29 @@ describe('ChatSessionController - task09 会话持久化集成', () => {
     expect(states.at(-1)?.status).toBe('idle');
   });
 
+  it('最终普通归档在 precheck 后失败时不发布 assistant 成功或 idle', async () => {
+    const sessionArchive = {
+      append: vi.fn(async () => {
+        throw new ArchiveIoUncertainError();
+      }),
+      assertReady: vi.fn(() => undefined),
+    };
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: '不能伪装成已提交' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const controller = createController(provider, {}, { sessionArchive });
+
+    const states = await collectStates(controller.submitUserText('开始'));
+
+    expect(states.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [{ role: 'user' }],
+      lastError: { code: 'archive_io_uncertain' },
+    });
+    expect(states.at(-1)?.messages).toHaveLength(1);
+  });
+
   it('keeps Stop authoritative while final archive persistence is still pending', async () => {
     const archiveGate = createDeferred<void>();
     const sessionArchive = {
@@ -1469,14 +1959,53 @@ describe('ChatSessionController - task09 会话持久化集成', () => {
     });
   });
 
-  it('restores typed Steer, Stop, and Review activities outside transcript turns', () => {
-    const controller = createController(new FakeProvider([]), {}, {
-      initialActivities: [
-        { type: 'steer', id: 'steer-1', runId: 'run-1', text: 'focus', createdAt: 1 },
-        { type: 'run.stopped', runId: 'run-1', createdAt: 2 },
-        { type: 'review.result', reviewId: 'review-1', content: { summary: 'done', findings: [] }, createdAt: 3 },
-      ],
+  it('keeps archive uncertainty authoritative when Stop races final turn persistence', async () => {
+    const archiveEntered = createDeferred<void>();
+    const archiveGate = createDeferred<void>();
+    let archiveState: 'ready' | 'archive_io_uncertain' = 'ready';
+    const sessionArchive = {
+      append: vi.fn(async () => {
+        archiveEntered.resolve();
+        await archiveGate.promise;
+        archiveState = 'archive_io_uncertain';
+        throw new ArchiveIoUncertainError();
+      }),
+      assertReady: vi.fn(() => {
+        if (archiveState === 'archive_io_uncertain') throw new ArchiveIoUncertainError();
+      }),
+    };
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'must not be published' },
+      { type: 'response.complete' },
+    ]);
+    const controller = createController(provider, {}, { sessionArchive });
+    const statesPromise = collectStates(controller.submitUserText('start'));
+    await archiveEntered.promise;
+
+    await expect(controller.stopRun()).resolves.toEqual({ accepted: true });
+    archiveGate.resolve();
+    const states = await statesPromise;
+
+    expect(states.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [{ role: 'user' }],
+      lastError: { code: 'archive_io_uncertain', retryable: false },
     });
+    expect(states.at(-1)?.messages).toHaveLength(1);
+  });
+
+  it('restores typed Steer, Stop, and Review activities outside transcript turns', () => {
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        initialActivities: [
+          { type: 'steer', id: 'steer-1', runId: 'run-1', text: 'focus', createdAt: 1 },
+          { type: 'run.stopped', runId: 'run-1', createdAt: 2 },
+          { type: 'review.result', reviewId: 'review-1', content: { summary: 'done', findings: [] }, createdAt: 3 },
+        ],
+      },
+    );
 
     expect(controller.getState()).toMatchObject({
       messages: [],
@@ -1547,8 +2076,13 @@ interface CompactionRequestForTest {
 interface ContextManagerMockOptions {
   onTokenUsage?: (totalPromptTokens: number) => void;
   onMessagesAppended?: (messages: readonly unknown[]) => void;
-  offloadToolResults?: (messages: unknown[], signal?: AbortSignal) => Promise<void>;
-  compact?: (messages: unknown[], request: CompactionRequestForTest, signal?: AbortSignal) => Promise<unknown>;
+  offloadToolResults?: (messages: unknown[], signal?: AbortSignal, assertCanExecute?: () => void) => Promise<void>;
+  compact?: (
+    messages: unknown[],
+    request: CompactionRequestForTest,
+    signal?: AbortSignal,
+    assertCanExecute?: () => void,
+  ) => Promise<unknown>;
 }
 
 function createContextManagerMock(options: ContextManagerMockOptions = {}): any {
@@ -1599,5 +2133,688 @@ function createDeferred<T>(): {
     reject: (reason) => {
       rejectPromise(reason);
     },
+  };
+}
+
+describe('ChatSessionController - isolated Skill 显式主 turn', () => {
+  it('envelope committed 后才发布 invocation/summary，后续 Provider 只看到主 turn', async () => {
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'main follow-up' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const child = completedSkillController();
+    const archive = skillEnvelopeArchive(['committed']);
+    const controller = createController(
+      provider,
+      {},
+      {
+        sessionArchive: archive.port,
+        skillRunController: child.port,
+      },
+    );
+
+    const states = await collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+
+    expect(archive.appendActivity).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'skill.run.started',
+      recordId: 'skill-run-start-skill-run-1',
+      skillRunId: 'skill-run-1',
+      childArchiveRef: 'archive/skill-run-1.jsonl',
+    }));
+    expect(archive.appendActivity.mock.invocationCallOrder[0]).toBeLessThan(child.run.mock.invocationCallOrder[0]!);
+    expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledOnce();
+    expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        schemaVersion: 1,
+        transactionId: 'skill-run-1',
+        invocation: expect.objectContaining({
+          content: 'bound provider invocation',
+          uiText: '/skill test --focus',
+          provenance: 'skill-invocation',
+        }),
+        summary: expect.objectContaining({
+          content: 'bounded child summary',
+          provenance: 'skill-result',
+        }),
+      }),
+    );
+    expect(states.at(-1)).toMatchObject({
+      status: 'idle',
+      messages: [
+        { role: 'user', parts: [{ type: 'text', text: '/skill test --focus' }] },
+        { role: 'assistant', parts: [{ type: 'text', text: 'bounded child summary' }] },
+      ],
+    });
+    expect(states.some((state) => state?.draft?.visibleText === 'child answer')).toBe(true);
+    expect(JSON.stringify(states.at(-1)?.messages)).not.toContain('child answer');
+
+    await collectStates(controller.submitUserText('continue'));
+    expect(provider.requests[0]?.messages).toEqual([
+      expect.objectContaining({ role: 'user', content: 'bound provider invocation' }),
+      expect.objectContaining({ role: 'assistant', content: 'bounded child summary' }),
+      expect.objectContaining({ role: 'user', content: 'continue' }),
+    ]);
+  });
+
+  it('publishes explicit activeChild while the child runs and clears it before completion', async () => {
+    const childEntered = createDeferred<void>();
+    const childRelease = createDeferred<void>();
+    const base = completedSkillController();
+    const child: SkillRunControllerPort = {
+      run: async function* (request) {
+        childEntered.resolve();
+        await childRelease.promise;
+        return yield* completedSkillRun(request);
+      },
+    };
+    let activeChild: { skillRunId: string; name: string; packageHash: string } | undefined;
+    const beginExplicitChild = vi.fn((value: typeof activeChild) => {
+      activeChild = value;
+    });
+    const endExplicitChild = vi.fn((skillRunId: string) => {
+      if (activeChild?.skillRunId === skillRunId) activeChild = undefined;
+    });
+    const skillSessionRuntime = {
+      get snapshot() {
+        return {
+          sessionId: 'session-1',
+          activeShared: [],
+          lastUsedOrder: 0,
+          generation: 0,
+          ...(activeChild === undefined ? {} : { activeChild }),
+        };
+      },
+      assertExecutionReady: vi.fn(),
+      beginTopLevelRun: vi.fn(async () => ({})),
+      endTopLevelRun: vi.fn(),
+      beginExplicitChild,
+      endExplicitChild,
+      resolveEnvironment: vi.fn(),
+    };
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        sessionArchive: skillEnvelopeArchive(['committed']).port,
+        skillRunController: child,
+        skillSessionRuntime: skillSessionRuntime as unknown as SkillSessionRuntimePort,
+      },
+    );
+
+    const statesPromise = collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    await childEntered.promise;
+    const activeWhileRunning = skillSessionRuntime.snapshot.activeChild;
+    childRelease.resolve();
+    const states = await statesPromise;
+    expect(base.run).not.toHaveBeenCalled();
+    expect(activeWhileRunning).toEqual({
+      skillRunId: 'skill-run-1',
+      name: 'test',
+      packageHash: 'a'.repeat(64),
+    });
+    expect(skillSessionRuntime.snapshot.activeChild).toBeUndefined();
+    expect(beginExplicitChild).toHaveBeenCalledOnce();
+    expect(endExplicitChild).toHaveBeenCalledWith('skill-run-1');
+    expect(states.at(-1)?.status).toBe('idle');
+  });
+
+  it('resumes an interrupted child without rewriting the committed parent start record', async () => {
+    const child = completedSkillController();
+    const archive = skillEnvelopeArchive(['committed']);
+    const startedActivity = {
+      type: 'skill.run.started' as const,
+      recordId: 'skill-run-start-skill-run-1',
+      name: 'test',
+      sourceId: 'project-agentcode:test:test',
+      packageHash: 'a'.repeat(64),
+      skillRunId: 'skill-run-1',
+      childArchiveRef: 'archive/skill-run-1.jsonl',
+      createdAt: 10,
+    };
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        initialActivities: [
+          startedActivity,
+          {
+            ...startedActivity,
+            type: 'skill.run.interrupted',
+            recordId: `${startedActivity.recordId}-interrupted`,
+            reason: 'Parent session ended before the isolated Skill terminal was committed.',
+          },
+        ],
+        sessionArchive: archive.port,
+        skillRunController: child.port,
+      },
+    );
+
+    const states = await collectStates(
+      controller.submitSkillInvocation(skillInvocation(), isolatedDefinition(), { resumeSkillRun: true }),
+    );
+
+    expect(archive.appendActivity).not.toHaveBeenCalled();
+    expect(child.run).toHaveBeenCalledWith(expect.objectContaining({ resume: true }));
+    expect(states.at(-1)?.status).toBe('idle');
+  });
+
+  it('not_committed 不发布主 turn，同 transaction 重试只重提 envelope 而不重跑 child', async () => {
+    const provider = new FakeProvider([]);
+    const child = completedSkillController();
+    const archive = skillEnvelopeArchive(['not_committed', 'committed']);
+    const controller = createController(
+      provider,
+      {},
+      {
+        sessionArchive: archive.port,
+        skillRunController: child.port,
+      },
+    );
+    const invocation = skillInvocation();
+    const definition = isolatedDefinition();
+
+    const first = await collectStates(controller.submitSkillInvocation(invocation, definition));
+    expect(first.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'skill_persistence_not_committed', retryable: true },
+    });
+
+    const second = await collectStates(controller.submitSkillInvocation(
+      { ...invocation, skillRunId: 'skill-run-retry' },
+      definition,
+    ));
+    expect(second.at(-1)).toMatchObject({ status: 'idle', messages: [{ role: 'user' }, { role: 'assistant' }] });
+    expect(child.run).toHaveBeenCalledOnce();
+    expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledTimes(2);
+    expect(archive.appendSkillTurnEnvelope.mock.calls[0]?.[0].transactionId).toBe('skill-run-1');
+    expect(archive.appendSkillTurnEnvelope.mock.calls[1]?.[0].transactionId).toBe('skill-run-1');
+  });
+
+  it('在 failed Skill 结果中明确提示已完成工具副作用不会回滚', async () => {
+    const archive = skillEnvelopeArchive(['committed']);
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        sessionArchive: archive.port,
+        skillRunController: failedSkillController(),
+      },
+    );
+
+    const states = await collectStates(
+      controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()),
+    );
+
+    expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summary: expect.objectContaining({
+          content: expect.stringContaining('Completed tool side effects are not rolled back.'),
+        }),
+      }),
+    );
+    expect(states.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [
+        { role: 'user' },
+        {
+          role: 'assistant',
+          parts: [{ type: 'text', text: expect.stringContaining('Completed tool side effects are not rolled back.') }],
+        },
+      ],
+    });
+  });
+
+  it('publishes a committed stopped Skill terminal in the current process', async () => {
+    const childEntered = createDeferred<void>();
+    const child: SkillRunControllerPort = {
+      run: async function* (request) {
+        const childArchiveRef = `archive/${request.skillRunId}.jsonl`;
+        yield {
+          type: 'skill.run.started',
+          skillRunId: request.skillRunId,
+          name: request.definition.name,
+          packageHash: request.definition.packageHash,
+        };
+        childEntered.resolve();
+        await new Promise<void>((resolve) => {
+          if (request.signal?.aborted) resolve();
+          else request.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        const activity = {
+          type: 'skill.run.stopped' as const,
+          recordId: `terminal-${request.skillRunId}`,
+          skillRunId: request.skillRunId,
+          name: request.definition.name,
+          sourceId: request.definition.source.sourceId,
+          packageHash: request.definition.packageHash,
+          childArchiveRef,
+          reason: 'stopped during child run',
+          createdAt: 1234,
+        };
+        yield {
+          type: 'skill.run.stopped',
+          skillRunId: request.skillRunId,
+          name: request.definition.name,
+          reason: activity.reason,
+        };
+        return {
+          status: 'stopped',
+          reason: activity.reason,
+          childArchiveRef,
+          activity,
+        };
+      },
+    };
+    const archive = skillEnvelopeArchive(['committed']);
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        sessionArchive: archive.port,
+        skillRunController: child,
+      },
+    );
+
+    const statesPromise = collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    await childEntered.promise;
+    await expect(controller.stopRun()).resolves.toEqual({ accepted: true });
+    const states = await statesPromise;
+
+    expect(archive.appendSkillTurnEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        result: expect.objectContaining({ type: 'skill.run.stopped' }),
+        summary: expect.objectContaining({
+          content: expect.stringContaining('Completed tool side effects are not rolled back.'),
+        }),
+      }),
+    );
+    expect(states.at(-1)).toMatchObject({
+      status: 'stopped',
+      messages: [
+        { role: 'user', parts: [{ type: 'text', text: '/skill test --focus' }] },
+        {
+          role: 'assistant',
+          parts: [{ type: 'text', text: expect.stringContaining('Completed tool side effects are not rolled back.') }],
+        },
+      ],
+      activities: [
+        expect.objectContaining({ type: 'skill', event: 'skill.run.started', name: 'test' }),
+        expect.objectContaining({ type: 'stopped', runId: 'skill-run-1' }),
+        expect.objectContaining({ type: 'skill', event: 'skill.run.stopped', name: 'test' }),
+      ],
+    });
+  });
+
+  it('publishes the committed Skill envelope when Stop arrives while its commit is pending', async () => {
+    const commitEntered = createDeferred<void>();
+    const commitRelease = createDeferred<void>();
+    const appendSkillTurnEnvelope = vi.fn(async () => {
+      commitEntered.resolve();
+      await commitRelease.promise;
+      return { status: 'committed' as const };
+    });
+    const archive: SessionArchivePort = {
+      append: async () => undefined,
+      appendActivity: async () => ({ status: 'committed' as const }),
+      appendSkillTurnEnvelope,
+      reconcile: async () => ({ status: 'committed' as const }),
+      assertReady: () => undefined,
+      state: 'ready',
+    };
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        sessionArchive: archive,
+        skillRunController: completedSkillController().port,
+      },
+    );
+
+    const statesPromise = collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    await commitEntered.promise;
+    await expect(controller.stopRun()).resolves.toEqual({ accepted: true });
+    commitRelease.resolve();
+    const states = await statesPromise;
+
+    expect(appendSkillTurnEnvelope).toHaveBeenCalledOnce();
+    expect(states.at(-1)).toMatchObject({
+      status: 'idle',
+      messages: [
+        { role: 'user', parts: [{ type: 'text', text: '/skill test --focus' }] },
+        { role: 'assistant', parts: [{ type: 'text', text: 'bounded child summary' }] },
+      ],
+      activities: [
+        expect.objectContaining({ type: 'skill', event: 'skill.run.started', name: 'test' }),
+        expect.objectContaining({ type: 'stopped', runId: 'skill-run-1' }),
+        expect.objectContaining({
+          id: 'terminal-skill-run-1',
+          type: 'skill',
+          event: 'skill.run.completed',
+        }),
+      ],
+    });
+  });
+
+  it('keeps the live Skill turn identical to the restarted archive when Stop races fsync', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-skill-stop-archive-'));
+    const commitEntered = createDeferred<void>();
+    const commitRelease = createDeferred<void>();
+    let blockEnvelopeSync = true;
+    const archive = new SessionArchive({
+      sessionsDir: join(root, '.agentcode', 'sessions'),
+      now: () => 1_700_000_000_000,
+      randomHex: () => '5a11',
+      io: {
+        sync: async (handle) => {
+          if (blockEnvelopeSync) {
+            blockEnvelopeSync = false;
+            commitEntered.resolve();
+            await commitRelease.promise;
+          }
+          await handle.sync();
+        },
+      },
+    });
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        sessionArchive: archive,
+        skillRunController: completedSkillController().port,
+      },
+    );
+
+    try {
+      const statesPromise = collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+      await commitEntered.promise;
+      const stopPromise = controller.stopRun();
+      commitRelease.resolve();
+
+      await expect(stopPromise).resolves.toEqual({ accepted: true });
+      const states = await statesPromise;
+      const live = controller.getState();
+      const restored = await loadSession(archive.filePath, root);
+
+      expect(states.at(-1)?.status).toBe('idle');
+      expect(live.status).toBe('idle');
+      expect(live.messages.map(({ role, parts }) => ({ role, parts }))).toEqual(
+        restored.messages.map(({ role, parts }) => ({ role, parts })),
+      );
+      expect(live.activities?.map((activity) => activity.type)).toEqual(['skill', 'stopped', 'skill']);
+      expect(restored.activities?.map((activity) => activity.type)).toEqual([
+        'skill.run.started',
+        'run.stopped',
+        'skill.run.completed',
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retries a Stop-aborted not-committed Skill envelope without rerunning the child', async () => {
+    const commitEntered = createDeferred<void>();
+    const commitRelease = createDeferred<void>();
+    let commitAttempt = 0;
+    const appendSkillTurnEnvelope = vi.fn(async () => {
+      commitAttempt += 1;
+      if (commitAttempt === 1) {
+        commitEntered.resolve();
+        await commitRelease.promise;
+        return { status: 'not_committed' as const };
+      }
+      return { status: 'committed' as const };
+    });
+    const archive: SessionArchivePort = {
+      append: async () => undefined,
+      appendActivity: async () => ({ status: 'committed' as const }),
+      appendSkillTurnEnvelope,
+      reconcile: async () => ({ status: 'committed' as const }),
+      assertReady: () => undefined,
+      state: 'ready',
+    };
+    const child = completedSkillController();
+    const controller = createController(
+      new FakeProvider([]),
+      {},
+      {
+        sessionArchive: archive,
+        skillRunController: child.port,
+      },
+    );
+
+    const firstStatesPromise = collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    await commitEntered.promise;
+    await expect(controller.stopRun()).resolves.toEqual({ accepted: true });
+    commitRelease.resolve();
+    const firstStates = await firstStatesPromise;
+
+    expect(firstStates.at(-1)).toMatchObject({ status: 'stopped', messages: [] });
+    expect(child.run).toHaveBeenCalledOnce();
+
+    const retryStates = await collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    expect(retryStates.at(-1)).toMatchObject({
+      status: 'idle',
+      messages: [
+        { role: 'user', parts: [{ type: 'text', text: '/skill test --focus' }] },
+        { role: 'assistant', parts: [{ type: 'text', text: 'bounded child summary' }] },
+      ],
+    });
+    expect(child.run).toHaveBeenCalledOnce();
+    expect(appendSkillTurnEnvelope).toHaveBeenCalledTimes(2);
+  });
+
+  it('uncertain 不发布主 turn，并冻结后续 Provider 启动', async () => {
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'must not run' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const child = completedSkillController();
+    const archive = skillEnvelopeArchive(['uncertain']);
+    const controller = createController(
+      provider,
+      {},
+      {
+        sessionArchive: archive.port,
+        skillRunController: child.port,
+      },
+    );
+
+    const skillStates = await collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    expect(skillStates.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'archive_io_uncertain', retryable: false },
+    });
+
+    const promptStates = await collectStates(controller.submitUserText('blocked after uncertain'));
+    expect(promptStates.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'archive_io_uncertain' },
+    });
+    expect(provider.requests).toEqual([]);
+  });
+
+  it('keeps archive uncertainty authoritative when Stop races the child failure', async () => {
+    const entered = createDeferred<void>();
+    const run = vi.fn(async function* (
+      request: SkillRunControllerRequest,
+    ): AsyncGenerator<SkillRunEvent, SkillRunControllerResult, undefined> {
+      entered.resolve();
+      await new Promise<void>((resolve) => request.signal?.addEventListener('abort', () => resolve(), { once: true }));
+      throw new ArchiveIoUncertainError();
+    });
+    const provider = new FakeProvider([
+      { type: 'content.delta', delta: 'must not run' },
+      { type: 'response.complete', finishReason: 'stop' },
+    ]);
+    const controller = createController(provider, {}, { skillRunController: { run } });
+
+    const skillStatesPromise = collectStates(controller.submitSkillInvocation(skillInvocation(), isolatedDefinition()));
+    await entered.promise;
+    await expect(controller.stopRun()).resolves.toEqual({ accepted: true });
+    const skillStates = await skillStatesPromise;
+    expect(skillStates.at(-1)).toMatchObject({
+      status: 'error',
+      lastError: { code: 'archive_io_uncertain', retryable: false },
+    });
+
+    const promptStates = await collectStates(controller.submitUserText('blocked after child uncertainty'));
+    expect(promptStates.at(-1)).toMatchObject({
+      status: 'error',
+      messages: [],
+      lastError: { code: 'archive_io_uncertain' },
+    });
+    expect(provider.requests).toEqual([]);
+  });
+});
+
+function completedSkillController(): {
+  port: SkillRunControllerPort;
+  run: ReturnType<typeof vi.fn>;
+} {
+  const run = vi.fn((request: SkillRunControllerRequest) => completedSkillRun(request));
+  return { port: { run }, run };
+}
+
+function failedSkillController(): SkillRunControllerPort {
+  return {
+    run: async function* (request) {
+      const childArchiveRef = `archive/${request.skillRunId}.jsonl`;
+      yield {
+        type: 'skill.run.started',
+        skillRunId: request.skillRunId,
+        name: request.definition.name,
+        packageHash: request.definition.packageHash,
+      };
+      const activity = {
+        type: 'skill.run.failed' as const,
+        recordId: `terminal-${request.skillRunId}`,
+        skillRunId: request.skillRunId,
+        name: request.definition.name,
+        sourceId: request.definition.source.sourceId,
+        packageHash: request.definition.packageHash,
+        childArchiveRef,
+        reason: 'provider failed after a write',
+        createdAt: 1234,
+      };
+      yield {
+        type: 'skill.run.failed',
+        skillRunId: request.skillRunId,
+        name: request.definition.name,
+        code: 'provider_error',
+        message: activity.reason,
+      };
+      return {
+        status: 'failed',
+        code: 'provider_error',
+        message: activity.reason,
+        childArchiveRef,
+        activity,
+      };
+    },
+  };
+}
+
+async function* completedSkillRun(
+  request: SkillRunControllerRequest,
+): AsyncGenerator<SkillRunEvent, SkillRunControllerResult, undefined> {
+  const childArchiveRef = `archive/${request.skillRunId}.jsonl`;
+  yield {
+    type: 'skill.run.started',
+    skillRunId: request.skillRunId,
+    name: request.definition.name,
+    packageHash: request.definition.packageHash,
+  };
+  yield { type: 'skill.run.iteration', skillRunId: request.skillRunId, iteration: 1 };
+  yield { type: 'skill.run.thinking', skillRunId: request.skillRunId, delta: 'private thinking' };
+  yield { type: 'skill.run.text', skillRunId: request.skillRunId, delta: 'child answer' };
+  const activity = {
+    type: 'skill.run.completed' as const,
+    recordId: `terminal-${request.skillRunId}`,
+    skillRunId: request.skillRunId,
+    name: request.definition.name,
+    sourceId: request.definition.source.sourceId,
+    packageHash: request.definition.packageHash,
+    childArchiveRef,
+    summary: 'bounded child summary',
+    fallback: false,
+    createdAt: 1234,
+  };
+  yield {
+    type: 'skill.run.completed',
+    skillRunId: request.skillRunId,
+    name: request.definition.name,
+    summary: activity.summary,
+    fallback: false,
+  };
+  return {
+    status: 'completed',
+    summary: activity.summary,
+    fallback: false,
+    childArchiveRef,
+    activity,
+  };
+}
+
+function skillEnvelopeArchive(statuses: Array<'committed' | 'not_committed' | 'uncertain'>) {
+  let state: 'ready' | 'archive_io_uncertain' = 'ready';
+  const appendActivity = vi.fn(async () => ({ status: 'committed' as const }));
+  const appendSkillTurnEnvelope = vi.fn(async (_envelope: SkillTurnEnvelopeInput) => {
+    const status = statuses.shift() ?? 'committed';
+    if (status === 'uncertain') state = 'archive_io_uncertain';
+    return { status };
+  });
+  const port: SessionArchivePort = {
+    append: async () => undefined,
+    appendActivity,
+    appendSkillTurnEnvelope,
+    reconcile: async () => ({ status: 'committed' as const }),
+    assertReady: () => {
+      if (state !== 'ready') throw new ArchiveIoUncertainError();
+    },
+    get state() {
+      return state;
+    },
+  };
+  return { port, appendActivity, appendSkillTurnEnvelope };
+}
+
+function skillInvocation(): SkillInvocation {
+  return {
+    skillRunId: 'skill-run-1',
+    name: 'test',
+    sourceId: 'project-agentcode:test:test',
+    packageHash: 'a'.repeat(64),
+    providerContent: 'bound provider invocation',
+    uiText: '/skill test --focus',
+    rawArguments: '--focus',
+    argv: ['--focus'],
+    trigger: 'user',
+  };
+}
+
+function isolatedDefinition(): SkillDefinition {
+  return {
+    name: 'test',
+    description: 'test',
+    body: 'test body',
+    metadata: {},
+    allowedTools: [],
+    allowedToolsAuthoritative: false,
+    execution: 'isolated',
+    visibleTools: [],
+    history: 'none',
+    placeholders: [],
+    source: {
+      scope: 'project-agentcode',
+      sourceId: 'project-agentcode:test:test',
+      relativePackagePath: 'test',
+      label: 'project',
+    },
+    definitionHash: 'a'.repeat(64),
+    packageHash: 'a'.repeat(64),
+    resources: [],
   };
 }

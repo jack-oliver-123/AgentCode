@@ -5,6 +5,7 @@ import type {
   AppSnapshot,
   PermissionSnapshot,
   QueueSnapshot,
+  SkillRuntimeSnapshot,
 } from './types.js';
 
 const EMPTY_QUEUE: QueueSnapshot = {
@@ -19,6 +20,20 @@ const DEFAULT_PERMISSIONS: PermissionSnapshot = {
   effectiveMode: 'normal',
   generation: 0,
   counts: { session: 0, project: 0, global: 0 },
+};
+
+const EMPTY_SKILLS: SkillRuntimeSnapshot = {
+  catalogGeneration: 0,
+  counts: {
+    available: 0,
+    active: 0,
+    shadowed: 0,
+    quarantined: 0,
+    commandConflicts: 0,
+    watchErrors: 0,
+  },
+  activeNames: [],
+  watchState: 'static',
 };
 
 export class AppRuntime {
@@ -41,7 +56,12 @@ export class AppRuntime {
       displayMode: mode,
       run: { phase: 'idle', reviewActive: false },
       queue: options.queue ?? EMPTY_QUEUE,
-      permissions: options.permissions ?? { ...DEFAULT_PERMISSIONS, selectedMode, effectiveMode: mode === 'plan' ? 'readonly' : selectedMode },
+      permissions: options.permissions ?? {
+        ...DEFAULT_PERMISSIONS,
+        selectedMode,
+        effectiveMode: mode === 'plan' ? 'readonly' : selectedMode,
+      },
+      skills: normalizeSkillSnapshot(options.skills ?? EMPTY_SKILLS),
       ...(options.session !== undefined ? { session: options.session } : {}),
       commandOutputs: [],
       audit: [],
@@ -116,6 +136,7 @@ export function reduceAppEvent(snapshot: AppSnapshot, event: AppEvent): AppSnaps
       return {
         ...base,
         run: event.run,
+        ...(snapshot.run.phase === 'idle' && event.run.phase !== 'idle' ? { commandOutputs: [] } : {}),
         displayMode: event.run.reviewActive ? 'review' : base.mode,
         permissions: {
           ...base.permissions,
@@ -132,6 +153,10 @@ export function reduceAppEvent(snapshot: AppSnapshot, event: AppEvent): AppSnaps
           effectiveMode: base.mode === 'plan' || base.run.reviewActive ? 'readonly' : event.permissions.selectedMode,
         },
       };
+    case 'skills.changed':
+      return snapshot.session?.id === event.sessionId
+        ? { ...base, skills: normalizeSkillSnapshot(event.skills) }
+        : base;
     case 'session.activated': {
       const nextMode = event.session.agentMode;
       const selectedMode = event.session.selectedPermissionMode;
@@ -150,6 +175,7 @@ export function reduceAppEvent(snapshot: AppSnapshot, event: AppEvent): AppSnaps
           queue: event.queue ?? EMPTY_QUEUE,
           run: { phase: 'idle', reviewActive: false },
           permissions: { ...base.permissions, selectedMode },
+          skills: event.skills === undefined ? resetSessionSkills(base.skills) : normalizeSkillSnapshot(event.skills),
           commandOutputs: [],
         },
         nextMode,
@@ -166,6 +192,7 @@ export function reduceAppEvent(snapshot: AppSnapshot, event: AppEvent): AppSnaps
         ...base,
         session: event.session,
         ...(event.queue !== undefined ? { queue: event.queue } : {}),
+        ...(event.skills !== undefined ? { skills: normalizeSkillSnapshot(event.skills) } : {}),
       };
     case 'audit.appended':
       return { ...base, audit: [...snapshot.audit, event.event] };
@@ -210,6 +237,53 @@ function omit<T extends object, K extends keyof T>(value: T, key: K): Omit<T, K>
   const result = { ...value };
   delete result[key];
   return result;
+}
+
+function resetSessionSkills(skills: SkillRuntimeSnapshot): SkillRuntimeSnapshot {
+  return {
+    catalogGeneration: skills.catalogGeneration,
+    counts: { ...skills.counts, active: 0 },
+    activeNames: [],
+    watchState: skills.watchState,
+  };
+}
+
+function normalizeSkillSnapshot(skills: SkillRuntimeSnapshot): SkillRuntimeSnapshot {
+  const snapshot: SkillRuntimeSnapshot = {
+    catalogGeneration: safeCount(skills.catalogGeneration),
+    counts: {
+      available: safeCount(skills.counts.available),
+      active: safeCount(skills.counts.active),
+      shadowed: safeCount(skills.counts.shadowed),
+      quarantined: safeCount(skills.counts.quarantined),
+      commandConflicts: safeCount(skills.counts.commandConflicts),
+      watchErrors: safeCount(skills.counts.watchErrors),
+    },
+    activeNames: skills.activeNames.slice(0, 128).map(safeSkillLabel),
+    watchState: isSkillWatchState(skills.watchState) ? skills.watchState : 'degraded',
+    ...(skills.activeChild === undefined
+      ? {}
+      : {
+          activeChild: {
+            name: safeSkillLabel(skills.activeChild.name),
+            runId: safeSkillLabel(skills.activeChild.runId),
+          },
+        }),
+    ...(skills.fault === 'archive_io_uncertain' ? { fault: skills.fault } : {}),
+  };
+  return snapshot;
+}
+
+function safeCount(value: number): number {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function safeSkillLabel(value: string): string {
+  return Array.from(value).slice(0, 128).join('');
+}
+
+function isSkillWatchState(value: string): value is SkillRuntimeSnapshot['watchState'] {
+  return value === 'static' || value === 'ready' || value === 'degraded' || value === 'reloading';
 }
 
 function freezeSnapshot(snapshot: AppSnapshot): AppSnapshot {

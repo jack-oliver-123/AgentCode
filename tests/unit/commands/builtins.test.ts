@@ -7,7 +7,7 @@ import { CommandError } from '../../../src/commands/errors.js';
 import { CommandParser } from '../../../src/commands/parser.js';
 import type { CommandDefinition } from '../../../src/commands/types.js';
 
-const EXPECTED_COMMANDS = ['help', 'compact', 'clear', 'plan', 'do', 'session', 'memory', 'permission', 'status', 'review', 'stop', 'steer', 'queue'];
+const EXPECTED_COMMANDS = ['help', 'compact', 'clear', 'plan', 'do', 'session', 'memory', 'permission', 'status', 'review', 'skill', 'skills', 'stop', 'steer', 'queue'];
 
 function createParser(): CommandParser<CommandDefinition> {
   return new CommandParser(createBuiltinCommandRegistry());
@@ -37,7 +37,7 @@ function parseCommand(text: string) {
 }
 
 describe('built-in commands', () => {
-  it('registers exactly 13 canonical commands and all specified aliases', () => {
+  it('registers exactly 15 canonical commands and all specified aliases', () => {
     const registry = createBuiltinCommandRegistry();
     expect(registry.listVisible().map((command) => command.metadata.name)).toEqual(EXPECTED_COMMANDS);
     expect(registry.lookup('commands')?.metadata.name).toBe('help');
@@ -59,6 +59,8 @@ describe('built-in commands', () => {
     ['/memory show invalid entry.md', 'memory'],
     ['/permission mode root', 'permission'],
     ['/review branch main --bad focus', 'review'],
+    ['/skill', 'skill'],
+    ['/skills unknown', 'skills'],
     ['/steer', 'steer'],
     ['/queue remove zero', 'queue'],
   ])('returns authoritative usage for invalid grammar: %s', (text, commandName) => {

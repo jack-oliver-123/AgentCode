@@ -218,6 +218,7 @@ describe('executeBatches', () => {
     expect(results[0]!.result.ok).toBe(true);
     expect(results[1]!.result.ok).toBe(false);
     if (!results[1]!.result.ok) {
+      expect(results[1]!.result.error.code).toBe('cancelled_by_stop');
       expect(results[1]!.result.error.message).toContain('cancelled');
     }
   });

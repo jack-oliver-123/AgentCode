@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import type { CommandActionExecutor } from '../../commands/dispatcher.js';
 import type { CommandContext } from '../../commands/context.js';
 import type { CommandAction, CommandOperation } from '../../commands/types.js';
@@ -13,8 +15,32 @@ import type { PermissionManager } from '../permissions/PermissionManager.js';
 import type { FrozenReviewTarget, ReviewTargetInput } from '../review/targetFreeze.js';
 import type { ReviewRunner } from '../review/ReviewRunner.js';
 import type { SessionWorkspace } from '../session/SessionWorkspace.js';
+import type { SkillCatalogSnapshot, SkillDefinition } from '../skills/types.js';
 import type { AppRuntime } from './AppRuntime.js';
-import type { AppSessionRuntime, RuntimeSessionController } from './AppSessionRuntime.js';
+import type {
+  AppSessionRuntime,
+  QueuedSkillResolution,
+  RuntimeSessionController,
+} from './AppSessionRuntime.js';
+import type { RouteAcceptance } from './InputRouter.js';
+
+export interface SkillCommandRuntimePort {
+  getCatalogSnapshot(): SkillCatalogSnapshot;
+  prepareInvocation(input: {
+    readonly operationId: string;
+    readonly sessionId: string;
+    readonly agentMode: 'default' | 'plan';
+    readonly definition: SkillDefinition;
+    readonly rawArguments: string;
+    readonly argv: readonly string[];
+    readonly uiText: string;
+  }): Promise<QueuedSkillResolution>;
+  deactivate(input:
+    | { readonly operationId: string; readonly sessionId: string; readonly name: string }
+    | { readonly operationId: string; readonly sessionId: string; readonly all: true }
+  ): Promise<RouteAcceptance>;
+  reload(): Promise<SkillCatalogSnapshot>;
+}
 
 export interface AppCommandExecutorOptions {
   runtime: AppRuntime;
@@ -25,7 +51,8 @@ export interface AppCommandExecutorOptions {
   memory: MemoryManager;
   freezeReviewTarget: (input: ReviewTargetInput, signal?: AbortSignal) => Promise<FrozenReviewTarget>;
   reviewRunner: ReviewRunner;
-  refreshCompletionSources?: (source: 'sessions' | 'memory' | 'permissions') => Promise<void>;
+  skills?: SkillCommandRuntimePort;
+  refreshCompletionSources?: (source: 'sessions' | 'memory' | 'permissions' | 'skills') => Promise<void>;
   now?: () => number;
 }
 
@@ -39,6 +66,7 @@ export class AppCommandExecutor implements CommandActionExecutor {
   } | undefined;
   private reviewPreflight: {
     id: string;
+    sessionId: string;
     abortController: AbortController;
     startMode: 'default' | 'plan';
   } | undefined;
@@ -102,7 +130,7 @@ export class AppCommandExecutor implements CommandActionExecutor {
         return;
       }
       case 'start_review':
-        await this.prepareReview(action.idempotencyKey, action.target);
+        await this.prepareReview(action.idempotencyKey, action.target, context.session.id);
         return;
       case 'request_queue_remove': {
         const queue = this.options.workspace.getActiveQueue().snapshot();
@@ -115,6 +143,17 @@ export class AppCommandExecutor implements CommandActionExecutor {
         if (this.options.workspace.getActiveQueue().snapshot().version !== action.expectedVersion) {
           throw new Error('Queue changed before preflight.');
         }
+        return;
+      case 'invoke_skill':
+        if (action.sessionId !== context.session.id) throw new Error('Skill command session changed before preflight.');
+        this.resolveCurrentSkill(action);
+        return;
+      case 'deactivate_skill':
+        if (action.sessionId !== context.session.id) throw new Error('Skill command session changed before preflight.');
+        this.assertSkillCatalogGeneration(action.catalogGeneration);
+        return;
+      case 'reload_skills':
+        this.requireSkillCommands();
         return;
       case 'submit_prompt':
         if (context.app.run.phase !== 'idle') throw new Error('A run is already active.');
@@ -129,6 +168,12 @@ export class AppCommandExecutor implements CommandActionExecutor {
   }
 
   async commit(action: CommandAction, context: CommandContext, _operation: CommandOperation): Promise<unknown> {
+    if (
+      requiresCurrentSession(action) &&
+      this.options.workspace.getActiveSnapshot().id !== context.session.id
+    ) {
+      throw new Error('Active session changed before command commit.');
+    }
     switch (action.type) {
       case 'show_notice':
         this.options.runtime.dispatch({
@@ -171,25 +216,29 @@ export class AppCommandExecutor implements CommandActionExecutor {
         await this.options.sessions.compact(action.instructions);
         return undefined;
       case 'create_session':
-        await this.options.workspace.createSession({
-          ...(action.name !== undefined ? { name: action.name } : {}),
-          selectedPermissionMode: this.options.permissions.snapshot().selectedMode,
+        return this.options.sessions.runWhenIdleForSession(context.session.id, async () => {
+          await this.options.workspace.createSession({
+            ...(action.name !== undefined ? { name: action.name } : {}),
+            selectedPermissionMode: this.options.permissions.snapshot().selectedMode,
+          });
+          await this.options.permissions.activateSession(this.options.workspace.getActiveSnapshot().id);
+          await this.options.permissions.setModeCap({ agentMode: 'default', reviewActive: false });
+          this.publishPermissions();
+          this.options.sessions.publishCurrentState(true);
+          this.expireInteractionsForInactiveSessions();
+          await this.options.refreshCompletionSources?.('sessions');
+          this.appendAudit(action.idempotencyKey, 'session.create', {
+            sessionId: this.options.workspace.getActiveSnapshot().id,
+          });
+          return undefined;
         });
-        await this.options.permissions.activateSession(this.options.workspace.getActiveSnapshot().id);
-        await this.options.permissions.setModeCap({ agentMode: 'default', reviewActive: false });
-        this.publishPermissions();
-        this.options.sessions.publishCurrentState(true);
-        this.expireInteractionsForInactiveSessions();
-        await this.options.refreshCompletionSources?.('sessions');
-        this.appendAudit(action.idempotencyKey, 'session.create', {
-          sessionId: this.options.workspace.getActiveSnapshot().id,
-        });
-        return undefined;
       case 'activate_session': {
-        const result = await this.activateSession(action.sessionId);
-        await this.options.refreshCompletionSources?.('sessions');
-        this.appendAudit(action.idempotencyKey, 'session.resume', { sessionId: result.session.id });
-        return result;
+        return this.options.sessions.runWhenIdleForSession(context.session.id, async () => {
+          const result = await this.activateSession(action.sessionId);
+          await this.options.refreshCompletionSources?.('sessions');
+          this.appendAudit(action.idempotencyKey, 'session.resume', { sessionId: result.session.id });
+          return result;
+        });
       }
       case 'rename_session':
         await this.options.workspace.renameSession(action.name);
@@ -288,32 +337,108 @@ export class AppCommandExecutor implements CommandActionExecutor {
         await this.startReview(action.idempotencyKey, target);
         return undefined;
       }
+      case 'invoke_skill': {
+        const queueIdentity = toQueueIdentity(action.idempotencyKey);
+        let definition: SkillDefinition | undefined;
+        const admission = await this.options.sessions.admitSkillCommand({
+          sessionId: action.sessionId,
+          payload: {
+            kind: 'skill',
+            name: action.name,
+            sourceId: action.sourceId,
+            rawArguments: action.rawArguments,
+            argv: action.argv,
+          },
+          identity: {
+            mutationId: queueIdentity,
+            queueItemId: queueIdentity,
+          },
+          validate: () => {
+            definition = this.resolveCurrentSkill(action);
+          },
+          prepare: async ({ sessionId, agentMode }) => {
+            if (definition === undefined) throw new Error('Skill command was not validated before preparation.');
+            return this.requireSkillCommands().prepareInvocation({
+              operationId: action.idempotencyKey,
+              sessionId,
+              agentMode,
+              definition,
+              rawArguments: action.rawArguments,
+              argv: action.argv,
+              uiText: action.uiText,
+            });
+          },
+        });
+        if (!admission.accepted) throw new Error(admission.reason);
+        if (admission.disposition === 'queued') {
+          this.appendAudit(action.idempotencyKey, 'skill.queued', {
+            name: action.name,
+            sourceId: action.sourceId,
+          });
+          return undefined;
+        }
+        this.appendAudit(action.idempotencyKey, 'skill.invoke', {
+          name: action.name,
+          sourceId: action.sourceId,
+          packageHash: action.packageHash,
+        });
+        return undefined;
+      }
+      case 'deactivate_skill': {
+        await this.options.sessions.runForSession(action.sessionId, async () => {
+          this.assertSkillCatalogGeneration(action.catalogGeneration);
+          const target = action.all === true
+            ? { operationId: action.idempotencyKey, sessionId: action.sessionId, all: true as const }
+            : action.name !== undefined
+              ? { operationId: action.idempotencyKey, sessionId: action.sessionId, name: action.name }
+              : undefined;
+          if (target === undefined) throw new Error('Skill deactivation target is missing.');
+          const result = await this.requireSkillCommands().deactivate(target);
+          if (!result.accepted) throw new Error(result.reason);
+        });
+        await this.options.refreshCompletionSources?.('skills');
+        this.appendAudit(action.idempotencyKey, 'skill.deactivate', {
+          ...(action.name === undefined ? {} : { name: action.name }),
+          all: action.all === true,
+        });
+        return undefined;
+      }
+      case 'reload_skills': {
+        const snapshot = await this.requireSkillCommands().reload();
+        await this.options.refreshCompletionSources?.('skills');
+        this.appendAudit(action.idempotencyKey, 'skill.reload', { generation: snapshot.generation });
+        return snapshot;
+      }
       case 'queue_add': {
-        const result = await this.options.sessions.queueAdd(action.text);
+        const queueIdentity = toQueueIdentity(action.idempotencyKey);
+        const result = await this.options.sessions.queueAdd(action.text, {
+          mutationId: queueIdentity,
+          queueItemId: queueIdentity,
+        });
         if (!result.accepted) throw new Error(result.reason);
         this.appendAudit(action.idempotencyKey, 'queue.add', { textLength: action.text.length });
         return undefined;
       }
       case 'queue_run':
-        await this.options.sessions.queueRun();
+        await this.options.sessions.queueRun({ mutationId: toQueueIdentity(action.idempotencyKey) });
         this.appendAudit(action.idempotencyKey, 'queue.run', {});
         return undefined;
       case 'queue_remove':
-        if (action.expectedVersion !== undefined && this.options.workspace.getActiveQueue().snapshot().version !== action.expectedVersion) {
-          throw new Error('Queue changed before removal.');
-        }
         {
-          const removed = await this.options.workspace.getActiveQueue().remove(action.index);
-          this.options.sessions.publishCurrentState();
+          const removed = await this.options.sessions.queueRemove(action.index, {
+            expectedSessionId: context.session.id,
+            ...(action.expectedVersion === undefined ? {} : { expectedVersion: action.expectedVersion }),
+            identity: { mutationId: toQueueIdentity(action.idempotencyKey) },
+          });
           this.appendAudit(action.idempotencyKey, 'queue.remove', { index: action.index, itemId: removed?.id });
           return removed;
         }
       case 'queue_clear':
-        if (action.expectedVersion !== undefined && this.options.workspace.getActiveQueue().snapshot().version !== action.expectedVersion) {
-          throw new Error('Queue changed before clear.');
-        }
-        await this.options.workspace.getActiveQueue().clear();
-        this.options.sessions.publishCurrentState();
+        await this.options.sessions.queueClear({
+          expectedSessionId: context.session.id,
+          ...(action.expectedVersion === undefined ? {} : { expectedVersion: action.expectedVersion }),
+          identity: { mutationId: toQueueIdentity(action.idempotencyKey) },
+        });
         this.appendAudit(action.idempotencyKey, 'queue.clear', {});
         return undefined;
       case 'request_queue_remove':
@@ -417,11 +542,11 @@ export class AppCommandExecutor implements CommandActionExecutor {
         await this.options.refreshCompletionSources?.('permissions');
         return request.mode;
       case 'confirm-queue-remove': {
-        if (this.options.workspace.getActiveQueue().snapshot().version !== request.queueVersion) {
-          throw new Error('Queue changed before confirmation.');
-        }
-        const removed = await this.options.workspace.getActiveQueue().remove(request.index);
-        this.options.sessions.publishCurrentState();
+        const removed = await this.options.sessions.queueRemove(request.index, {
+          expectedSessionId: request.sessionId,
+          expectedVersion: request.queueVersion,
+          identity: { mutationId: toQueueIdentity(request.idempotencyKey) },
+        });
         this.appendAudit(request.idempotencyKey, 'queue.remove', {
           index: request.index,
           itemId: removed?.id,
@@ -429,19 +554,21 @@ export class AppCommandExecutor implements CommandActionExecutor {
         return removed;
       }
       case 'confirm-queue-clear':
-        if (this.options.workspace.getActiveQueue().snapshot().version !== request.queueVersion) {
-          throw new Error('Queue changed before confirmation.');
-        }
-        await this.options.workspace.getActiveQueue().clear();
-        this.options.sessions.publishCurrentState();
+        await this.options.sessions.queueClear({
+          expectedSessionId: request.sessionId,
+          expectedVersion: request.queueVersion,
+          identity: { mutationId: toQueueIdentity(request.idempotencyKey) },
+        });
         this.appendAudit(request.idempotencyKey, 'queue.clear', {});
         return undefined;
       case 'session-picker':
         if (response.kind !== 'selected') throw new Error('Session picker requires a selected response.');
-        await this.activateSession(response.value);
-        await this.options.refreshCompletionSources?.('sessions');
-        this.appendAudit(request.idempotencyKey, 'session.resume', { sessionId: response.value });
-        return response.value;
+        return this.options.sessions.runWhenIdleForSession(request.sessionId, async () => {
+          await this.activateSession(response.value);
+          await this.options.refreshCompletionSources?.('sessions');
+          this.appendAudit(request.idempotencyKey, 'session.resume', { sessionId: response.value });
+          return response.value;
+        });
       case 'tool-approval':
         return response;
     }
@@ -460,6 +587,9 @@ export class AppCommandExecutor implements CommandActionExecutor {
     const prepared = this.reviewPreflight;
     if (prepared === undefined || prepared.id !== reviewId) {
       throw new Error('Review preflight is no longer active.');
+    }
+    if (this.options.workspace.getActiveSnapshot().id !== prepared.sessionId) {
+      throw new Error('Active session changed before Review start.');
     }
     this.reviewPreflight = undefined;
     const review = {
@@ -485,6 +615,7 @@ export class AppCommandExecutor implements CommandActionExecutor {
     review: NonNullable<AppCommandExecutor['activeReview']>,
     target: FrozenReviewTarget,
   ): Promise<void> {
+    let shouldDrain = false;
     try {
       const result = await this.options.reviewRunner.run(
         target,
@@ -497,6 +628,7 @@ export class AppCommandExecutor implements CommandActionExecutor {
         panel: { id: review.id, kind: 'review', title: 'Review', data: result },
       });
       this.appendAudit(review.id, 'review.complete', { findings: result.findings.length });
+      shouldDrain = true;
     } catch (error) {
       if (review.abortController.signal.aborted) {
         this.options.runtime.dispatch({
@@ -524,7 +656,7 @@ export class AppCommandExecutor implements CommandActionExecutor {
       } finally {
         if (this.activeReview === review) this.activeReview = undefined;
         this.options.runtime.dispatch({ type: 'review.finished' });
-        this.options.sessions.drainQueueIfReady();
+        if (shouldDrain) this.options.sessions.drainQueueIfReady();
       }
     }
   }
@@ -542,17 +674,21 @@ export class AppCommandExecutor implements CommandActionExecutor {
     return result;
   }
 
-  private async prepareReview(reviewId: string, target: ReviewTargetInput): Promise<void> {
-    if (this.activeReview !== undefined || this.reviewPreflight !== undefined) {
-      throw new Error('A review operation is already active.');
-    }
-    const preflight = {
-      id: reviewId,
-      abortController: new AbortController(),
-      startMode: this.options.runtime.getSnapshot().mode,
-    };
-    this.reviewPreflight = preflight;
-    this.options.runtime.dispatch({ type: 'review.started', runId: reviewId });
+  private async prepareReview(reviewId: string, target: ReviewTargetInput, sessionId: string): Promise<void> {
+    const preflight = await this.options.sessions.runWhenIdleForSession(sessionId, async () => {
+      if (this.activeReview !== undefined || this.reviewPreflight !== undefined) {
+        throw new Error('A review operation is already active.');
+      }
+      const next = {
+        id: reviewId,
+        sessionId,
+        abortController: new AbortController(),
+        startMode: this.options.runtime.getSnapshot().mode,
+      };
+      this.reviewPreflight = next;
+      this.options.runtime.dispatch({ type: 'review.started', runId: reviewId });
+      return next;
+    });
     try {
       await this.options.permissions.setModeCap({ agentMode: preflight.startMode, reviewActive: true });
       this.publishPermissions();
@@ -614,6 +750,32 @@ export class AppCommandExecutor implements CommandActionExecutor {
     if (!this.prepared.has(key)) throw new Error(`Missing preflight result for ${key}.`);
     return this.prepared.get(key) as T;
   }
+
+  private requireSkillCommands(): SkillCommandRuntimePort {
+    if (this.options.skills === undefined) throw new Error('Skill commands are unavailable.');
+    return this.options.skills;
+  }
+
+  private assertSkillCatalogGeneration(expectedGeneration: number): SkillCatalogSnapshot {
+    const snapshot = this.requireSkillCommands().getCatalogSnapshot();
+    if (snapshot.generation !== expectedGeneration) {
+      throw new Error('Skill catalog changed before command execution.');
+    }
+    return snapshot;
+  }
+
+  private resolveCurrentSkill(action: Extract<CommandAction, { type: 'invoke_skill' }>): SkillDefinition {
+    const snapshot = this.assertSkillCatalogGeneration(action.catalogGeneration);
+    const definition = snapshot.effectiveByName.get(action.name);
+    if (
+      definition === undefined ||
+      definition.source.sourceId !== action.sourceId ||
+      definition.packageHash !== action.packageHash
+    ) {
+      throw new Error(`Skill target changed before command execution: ${action.name}`);
+    }
+    return definition;
+  }
 }
 
 function errorCode(error: unknown): string {
@@ -625,6 +787,10 @@ function errorCode(error: unknown): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function toQueueIdentity(idempotencyKey: string): string {
+  return `command_${createHash('sha256').update(idempotencyKey).digest('hex')}`;
 }
 
 function requiresCurrentSession(action: CommandAction): boolean {

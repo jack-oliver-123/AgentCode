@@ -1,4 +1,10 @@
 import { CommandError } from '../errors.js';
+import {
+  createSkillInvocationOperation,
+  unknownSkill,
+  type SkillCommandSnapshot,
+  type SkillInvokeOperation,
+} from '../skillRegistry.js';
 import type {
   CommandDefinition,
   CommandOperation,
@@ -30,6 +36,12 @@ export type BuiltinOperation =
   | (Operation<'review.worktree'> & { focus?: string })
   | (Operation<'review.branch'> & { branch: string; focus?: string })
   | (Operation<'review.pr'> & { target: string; focus?: string })
+  | SkillInvokeOperation
+  | (Operation<'skills.list'> & { catalogGeneration: number })
+  | (Operation<'skills.status'> & { catalogGeneration: number })
+  | (Operation<'skills.show'> & { name: string; catalogGeneration: number })
+  | (Operation<'skills.deactivate'> & { name?: string; all?: boolean; catalogGeneration: number })
+  | Operation<'skills.reload'>
   | Operation<'stop'>
   | (Operation<'steer'> & { text: string })
   | (Operation<'queue.add'> & { text: string })
@@ -47,6 +59,7 @@ type Operation<TKind extends string> = CommandOperation & {
 export function parseBuiltinOperation(
   canonicalName: string,
   input: ParsedCommandInput<CommandDefinition>,
+  skillCommands?: SkillCommandSnapshot,
 ): BuiltinOperation | CommandError {
   switch (canonicalName) {
     case 'help':
@@ -93,6 +106,10 @@ export function parseBuiltinOperation(
       return operation('status.open', 'immediate', 'allow');
     case 'review':
       return parseReview(input);
+    case 'skill':
+      return parseSkill(input, skillCommands);
+    case 'skills':
+      return parseSkills(input, skillCommands);
     case 'stop':
       return operation('stop', 'immediate', 'allow');
     case 'steer':
@@ -104,6 +121,57 @@ export function parseBuiltinOperation(
     default:
       return new CommandError('unknown_command', `Unknown built-in command: ${canonicalName}`);
   }
+}
+
+function parseSkill(
+  input: ParsedCommandInput<CommandDefinition>,
+  skills: SkillCommandSnapshot | undefined,
+): SkillInvokeOperation | CommandError {
+  const name = input.argv[0]?.toLocaleLowerCase('en-US');
+  if (name === undefined) return invalid(input);
+  const snapshot = skills?.capture();
+  if (snapshot === undefined) return unknownSkill(name);
+  const entry = snapshot.getSkill(name);
+  if (entry === undefined) return unknownSkill(name);
+  return createSkillInvocationOperation(
+    entry,
+    snapshot.generation,
+    rawAfterFirstArgument(input.rawArguments),
+    input.argv.slice(1),
+    input.raw,
+  );
+}
+
+function parseSkills(
+  input: ParsedCommandInput<CommandDefinition>,
+  skills: SkillCommandSnapshot | undefined,
+): BuiltinOperation | CommandError {
+  const generation = skills?.generation ?? 0;
+  const subcommand = input.argv[0]?.toLocaleLowerCase('en-US') ?? 'list';
+  if (subcommand === 'list' && input.argv.length <= 1) {
+    return { ...operation('skills.list', 'immediate', 'allow'), catalogGeneration: generation };
+  }
+  if (subcommand === 'status' && input.argv.length === 1) {
+    return { ...operation('skills.status', 'immediate', 'allow'), catalogGeneration: generation };
+  }
+  if (subcommand === 'show' && input.argv.length === 2) {
+    const name = input.argv[1]!.toLocaleLowerCase('en-US');
+    if (skills?.getSkill(name) === undefined) return unknownSkill(name);
+    return { ...operation('skills.show', 'immediate', 'allow'), name, catalogGeneration: generation };
+  }
+  if (subcommand === 'deactivate' && input.argv.length === 2) {
+    return input.argv[1] === '--all'
+      ? { ...operation('skills.deactivate', 'immediate', 'control-write'), all: true, catalogGeneration: generation }
+      : {
+          ...operation('skills.deactivate', 'immediate', 'control-write'),
+          name: input.argv[1]!.toLocaleLowerCase('en-US'),
+          catalogGeneration: generation,
+        };
+  }
+  if (subcommand === 'reload' && input.argv.length === 1) {
+    return operation('skills.reload', 'immediate', 'control-write');
+  }
+  return invalid(input);
 }
 
 function parseSession(input: ParsedCommandInput<CommandDefinition>): BuiltinOperation | CommandError {
@@ -232,6 +300,12 @@ function invalid(input: ParsedCommandInput<CommandDefinition>): CommandError {
 
 function optionalRaw(input: ParsedCommandInput<CommandDefinition>): string | undefined {
   return input.rawArguments.length === 0 ? undefined : input.rawArguments;
+}
+
+function rawAfterFirstArgument(rawArguments: string): string {
+  const separator = /\s/u.exec(rawArguments);
+  if (separator === null) return '';
+  return rawArguments.slice(separator.index).trimStart();
 }
 
 function normalizeCommandSelector(value: string): string {

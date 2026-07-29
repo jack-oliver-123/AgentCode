@@ -212,6 +212,33 @@ describe('CommandDispatcher', () => {
     });
   });
 
+  it('does not consume the command input when the first Skill commit fails', async () => {
+    const action: CommandAction = {
+      type: 'invoke_skill',
+      idempotencyKey: 'skill-1',
+      sessionId: 'session-1',
+      name: 'commit',
+      sourceId: 'bundled:commit:commit',
+      packageHash: 'a'.repeat(64),
+      catalogGeneration: 1,
+      rawArguments: 'message',
+      argv: ['message'],
+      uiText: '/commit message',
+    };
+    const harness = createHarness({ commit: async () => { throw new Error('Skill start failed'); } });
+    const command = definition(
+      { kind: 'skill.invoke', activeRunPolicy: 'queue', readonlyPolicy: 'allow' },
+      [action],
+    );
+
+    expect(await harness.dispatcher.dispatch(parsed(command))).toMatchObject({
+      kind: 'failed',
+      consumed: false,
+      completed: [],
+      error: { code: 'commit_failed' },
+    });
+  });
+
   it('deduplicates already committed action idempotency keys', async () => {
     const harness = createHarness();
     const command = definition(

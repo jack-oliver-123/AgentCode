@@ -1,9 +1,15 @@
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
 
 const PORT = Number.parseInt(process.env['AGENTCODE_MOCK_SSE_PORT'] ?? '0', 10);
 const CHUNK_DELAY_MS = Number.parseInt(process.env['AGENTCODE_MOCK_SSE_DELAY_MS'] ?? '700', 10);
 const URL_FILE = process.env['AGENTCODE_MOCK_SSE_URL_FILE'];
+const REQUEST_LOG_FILE = process.env['AGENTCODE_MOCK_SSE_REQUEST_LOG'];
+const PIN_UPDATE_GATE_FILE = process.env['AGENTCODE_MOCK_SSE_PIN_UPDATE_GATE_FILE'];
+const CHILD_STEER_GATE_FILE = process.env['AGENTCODE_MOCK_SSE_CHILD_STEER_GATE_FILE'];
+const TRACE_REQUESTS = process.env['AGENTCODE_MOCK_SSE_TRACE'] === '1';
+const RUNTIME_QUEUE_HOLD_MS = 30_000;
+const RUNTIME_QUEUE_PROMPT = 'runtime e2e task';
 const FIRST_REPLY = 'streammarker first answer';
 const SECOND_REPLY = 'I remember first answer.';
 const TOOL_FIXTURE_PATH = 'tool-fixture.txt';
@@ -12,6 +18,14 @@ const TOOL_FINAL_REPLY = `Tool summary: ${TOOL_FIXTURE_TEXT}.`;
 const PROJECT_RULE_MARKER = 'TASK09_E2E_PROJECT_RULE';
 const RESUME_REPLY = 'Resume context is active.';
 const PREFERENCE_REPLY = 'Preference recorded.';
+const TASK18_COMMIT_REPLY = 'TASK18_SHARED_COMMIT_COMPLETE';
+const TASK18_PIN_OLD_REPLY = 'TASK18_PIN_OLD_RUN_COMPLETE';
+const TASK18_PIN_NEW_REPLY = 'TASK18_PIN_NEW_RUN_COMPLETE';
+const TASK18_PIN_RESOURCE_CALL_ID = 'call-task18-pin-resource';
+const TASK18_CHILD_TRANSIENT = 'TASK18_CHILD_TRANSIENT_TRACE';
+const TASK18_CHILD_COMMAND_CALL_ID = 'call-task18-child-command';
+const TASK18_RECOVER_REPLY = 'TASK18_RECOVER_POLL_COMPLETE';
+const TASK18_NEW_PACKAGE_REPLY = 'TASK18_NEW_PACKAGE_POLL_COMPLETE';
 const NOTE_OPERATION_REPLY = JSON.stringify([
   {
     op: 'add',
@@ -25,22 +39,58 @@ const NOTE_OPERATION_REPLY = JSON.stringify([
 ]);
 const REVIEW_REPLY = JSON.stringify({ findings: [], summary: '未发现符合报告阈值的问题。' });
 
+let requestSequence = 0;
+
 const server = createServer(async (request, response) => {
+  const requestId = ++requestSequence;
   const body = await readRequestBody(request);
+  logRequest(request.url, body);
+  traceRequest(requestId, 'received', body);
 
   if (request.url?.endsWith('/chat/completions') === true) {
     await writeOpenAIStream(response, body);
+    traceRequest(requestId, 'completed', body);
     return;
   }
 
   if (request.url?.endsWith('/messages') === true) {
     await writeAnthropicStream(response, body);
+    traceRequest(requestId, 'completed', body);
     return;
   }
 
   response.writeHead(404, { 'content-type': 'text/plain' });
   response.end('not found');
 });
+
+function traceRequest(requestId: number, phase: 'received' | 'completed', rawBody: string): void {
+  if (!TRACE_REQUESTS) return;
+  const binding = latestSkillInvocationBinding(rawBody);
+  const toolCall = selectOpenAIToolCall(rawBody);
+  const marker =
+    binding?.arguments.includes('first-child') === true
+      ? 'first-child'
+      : binding?.arguments.includes('stop-child') === true
+        ? 'stop-child'
+        : binding?.arguments.includes('queued-child') === true
+          ? 'queued-child'
+          : 'none';
+  process.stderr.write(
+    `[mock-sse] request=${requestId} phase=${phase} binding=${binding?.name ?? 'none'} marker=${marker} tool=${toolCall?.name ?? 'none'}\n`,
+  );
+}
+
+function logRequest(url: string | undefined, rawBody: string): void {
+  if (REQUEST_LOG_FILE === undefined) return;
+
+  let body: unknown = rawBody;
+  try {
+    body = JSON.parse(rawBody) as unknown;
+  } catch {
+    // Preserve malformed request evidence without interrupting the mock server.
+  }
+  appendFileSync(REQUEST_LOG_FILE, `${JSON.stringify({ createdAt: Date.now(), url, body })}\n`, 'utf8');
+}
 
 server.listen(PORT, '127.0.0.1', () => {
   const address = server.address();
@@ -62,17 +112,22 @@ process.once('SIGINT', closeServerAndExit);
 async function writeOpenAIStream(response: ServerResponse, rawBody: string): Promise<void> {
   response.writeHead(200, streamHeaders());
 
-  if (shouldReturnToolCall(rawBody)) {
-    await writeOpenAIToolCall(response);
+  const toolCall = selectOpenAIToolCall(rawBody);
+  if (toolCall !== undefined) {
+    await writeOpenAIToolCall(response, toolCall);
     return;
   }
 
   const reply = chooseReply(rawBody);
   const chunks = splitReply(reply);
+  const chunkDelayMs = hasLastUserText(rawBody, RUNTIME_QUEUE_PROMPT)
+    ? RUNTIME_QUEUE_HOLD_MS
+    : CHUNK_DELAY_MS;
   for (const [index, chunk] of chunks.entries()) {
     response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: chunk }, finish_reason: null }] })}\n\n`);
     if (index < chunks.length - 1) {
-      await delay(CHUNK_DELAY_MS);
+      await delayWhileOpen(response, chunkDelayMs);
+      if (response.destroyed) return;
     }
   }
 
@@ -81,7 +136,25 @@ async function writeOpenAIStream(response: ServerResponse, rawBody: string): Pro
   response.end();
 }
 
-async function writeOpenAIToolCall(response: ServerResponse): Promise<void> {
+interface OpenAIToolCallSpec {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments: Readonly<Record<string, unknown>>;
+  readonly leadingContent?: string;
+  readonly leadingDelayMs?: number;
+  readonly argumentDelayMs?: number;
+  readonly argumentGateFile?: string;
+}
+
+async function writeOpenAIToolCall(response: ServerResponse, call: OpenAIToolCallSpec): Promise<void> {
+  const argumentsText = JSON.stringify(call.arguments);
+  const splitAt = Math.max(1, Math.ceil(argumentsText.length / 2));
+  if (call.leadingContent !== undefined) {
+    response.write(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: call.leadingContent }, finish_reason: null }] })}\n\n`,
+    );
+    await delay(call.leadingDelayMs ?? CHUNK_DELAY_MS);
+  }
   response.write(
     `data: ${JSON.stringify({
       choices: [
@@ -90,11 +163,11 @@ async function writeOpenAIToolCall(response: ServerResponse): Promise<void> {
             tool_calls: [
               {
                 index: 0,
-                id: 'call-read-fixture',
+                id: call.id,
                 type: 'function',
                 function: {
-                  name: 'read_file',
-                  arguments: '{"path":',
+                  name: call.name,
+                  arguments: argumentsText.slice(0, splitAt),
                 },
               },
             ],
@@ -104,7 +177,11 @@ async function writeOpenAIToolCall(response: ServerResponse): Promise<void> {
       ],
     })}\n\n`,
   );
-  await delay(CHUNK_DELAY_MS);
+  if (call.argumentGateFile !== undefined) {
+    await waitForFile(call.argumentGateFile, 30_000);
+  } else {
+    await delay(call.argumentDelayMs ?? CHUNK_DELAY_MS);
+  }
   response.write(
     `data: ${JSON.stringify({
       choices: [
@@ -114,7 +191,7 @@ async function writeOpenAIToolCall(response: ServerResponse): Promise<void> {
               {
                 index: 0,
                 function: {
-                  arguments: `${JSON.stringify(TOOL_FIXTURE_PATH)}}`,
+                  arguments: argumentsText.slice(splitAt),
                 },
               },
             ],
@@ -142,7 +219,8 @@ async function writeAnthropicStream(response: ServerResponse, rawBody: string): 
       `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: chunk } })}\n\n`,
     );
     if (index < chunks.length - 1) {
-      await delay(CHUNK_DELAY_MS);
+      await delayWhileOpen(response, CHUNK_DELAY_MS);
+      if (response.destroyed) return;
     }
   }
 
@@ -158,6 +236,9 @@ function chooseReply(rawBody: string): string {
   if (isMemoryMaintenanceRequest(rawBody)) {
     return NOTE_OPERATION_REPLY;
   }
+  if (hasCurrentInvocationToolResult(rawBody, TASK18_CHILD_COMMAND_CALL_ID)) {
+    return childSummary(latestSkillInvocationBinding(rawBody)?.arguments ?? 'unknown');
+  }
   if (!rawBody.includes(PROJECT_RULE_MARKER)) {
     return 'Project rule marker is missing.';
   }
@@ -166,6 +247,22 @@ function chooseReply(rawBody: string): string {
   }
   if (hasLastUserText(rawBody, 'remember: never use')) {
     return PREFERENCE_REPLY;
+  }
+  if (hasCurrentInvocationToolResult(rawBody, TASK18_PIN_RESOURCE_CALL_ID)) {
+    return TASK18_PIN_OLD_REPLY;
+  }
+  const binding = latestSkillInvocationBinding(rawBody);
+  if (binding?.name === 'commit') {
+    return TASK18_COMMIT_REPLY;
+  }
+  if (binding?.name === 'pin') {
+    return binding.arguments.includes('new-run') ? TASK18_PIN_NEW_REPLY : TASK18_PIN_OLD_REPLY;
+  }
+  if (binding?.name === 'recover') {
+    return TASK18_RECOVER_REPLY;
+  }
+  if (binding?.name === 'newskill') {
+    return TASK18_NEW_PACKAGE_REPLY;
   }
   if (hasToolResultContext(rawBody)) {
     return TOOL_FINAL_REPLY;
@@ -182,8 +279,53 @@ function hasLastUserText(rawBody: string, text: string): boolean {
   return matchesMessage(parseMessages(rawBody).at(-1), 'user', text);
 }
 
-function shouldReturnToolCall(rawBody: string): boolean {
-  return hasFixtureQuestion(rawBody) && !hasToolResultContext(rawBody);
+function selectOpenAIToolCall(rawBody: string): OpenAIToolCallSpec | undefined {
+  if (hasFixtureQuestion(rawBody) && !hasToolResultContext(rawBody)) {
+    return {
+      id: 'call-read-fixture',
+      name: 'read_file',
+      arguments: { path: TOOL_FIXTURE_PATH },
+    };
+  }
+
+  const binding = latestSkillInvocationBinding(rawBody);
+  if (
+    binding?.name === 'pin' &&
+    binding.arguments.includes('old-run') &&
+    !hasCurrentInvocationToolResult(rawBody, TASK18_PIN_RESOURCE_CALL_ID)
+  ) {
+    return {
+      id: TASK18_PIN_RESOURCE_CALL_ID,
+      name: 'read_skill_resource',
+      arguments: { name: 'pin', path: 'guide.txt', mode: 'content' },
+      ...(binding.arguments.includes('old-run') && PIN_UPDATE_GATE_FILE !== undefined
+        ? { argumentGateFile: PIN_UPDATE_GATE_FILE }
+        : {}),
+    };
+  }
+
+  if (binding?.name === 'test' && !hasCurrentInvocationToolResult(rawBody, TASK18_CHILD_COMMAND_CALL_ID)) {
+    return {
+      id: TASK18_CHILD_COMMAND_CALL_ID,
+      name: 'run_command',
+      arguments: { command: 'node -e "console.log(\'TASK18_TOOL_OK\')"' },
+      leadingContent: TASK18_CHILD_TRANSIENT,
+      leadingDelayMs: binding.arguments.includes('stop-child') ? 30_000 : CHUNK_DELAY_MS,
+      argumentDelayMs: 0,
+      ...(binding.arguments.includes('first-child') && CHILD_STEER_GATE_FILE !== undefined
+        ? { argumentGateFile: CHILD_STEER_GATE_FILE }
+        : {}),
+    };
+  }
+
+  return undefined;
+}
+
+function childSummary(argumentsText: string): string {
+  if (argumentsText.includes('first-child')) return 'TASK18_CHILD_FIRST_SUMMARY';
+  if (argumentsText.includes('queued-child')) return 'TASK18_CHILD_QUEUED_SUMMARY';
+  if (argumentsText.includes('stop-child')) return 'TASK18_CHILD_STOP_UNEXPECTED_SUMMARY';
+  return 'TASK18_CHILD_SUMMARY';
 }
 
 function hasFixtureQuestion(rawBody: string): boolean {
@@ -196,6 +338,78 @@ function hasToolResultContext(rawBody: string): boolean {
   return parseMessages(rawBody).some(
     (message) => isOpenAIToolResultMessage(message) || isAnthropicToolResultMessage(message),
   );
+}
+
+function hasCurrentInvocationToolResult(rawBody: string, toolCallId: string): boolean {
+  const messages = parseMessages(rawBody);
+  const bindingIndex = latestSkillInvocationMessageIndex(messages);
+  if (bindingIndex < 0) return false;
+  return messages.slice(bindingIndex + 1).some((message) => {
+    if (typeof message !== 'object' || message === null) return false;
+    const candidate = message as { role?: unknown; tool_call_id?: unknown };
+    return candidate.role === 'tool' && candidate.tool_call_id === toolCallId;
+  });
+}
+
+interface SkillInvocationBinding {
+  readonly name: string;
+  readonly packageHash: string;
+  readonly arguments: string;
+}
+
+function latestSkillInvocationBinding(rawBody: string): SkillInvocationBinding | undefined {
+  const messages = parseMessages(rawBody);
+  const messageIndex = latestSkillInvocationMessageIndex(messages);
+  return messageIndex < 0 ? undefined : parseSkillInvocationBinding(messages[messageIndex]);
+}
+
+function latestSkillInvocationMessageIndex(messages: readonly unknown[]): number {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (parseSkillInvocationBinding(messages[index]) === undefined) continue;
+    const superseded = messages.slice(index + 1).some((message) => {
+      if (typeof message !== 'object' || message === null) return false;
+      const candidate = message as { role?: unknown; content?: unknown };
+      return (
+        candidate.role === 'user' &&
+        typeof candidate.content === 'string' &&
+        !candidate.content.includes('<steer-guidance>')
+      );
+    });
+    return superseded ? -1 : index;
+  }
+  return -1;
+}
+
+function parseSkillInvocationBinding(message: unknown): SkillInvocationBinding | undefined {
+  if (typeof message !== 'object' || message === null) return undefined;
+  const candidate = message as { role?: unknown; content?: unknown };
+  if (candidate.role !== 'user' || typeof candidate.content !== 'string') return undefined;
+  for (const line of candidate.content.split(/\r?\n/u)) {
+    if (!line.includes('"schema":"agentcode-skill-invocation-v1"')) continue;
+    try {
+      const parsed = JSON.parse(line) as {
+        schema?: unknown;
+        name?: unknown;
+        packageHash?: unknown;
+        bindings?: { arguments?: unknown };
+      };
+      if (
+        parsed.schema === 'agentcode-skill-invocation-v1' &&
+        typeof parsed.name === 'string' &&
+        typeof parsed.packageHash === 'string' &&
+        typeof parsed.bindings?.arguments === 'string'
+      ) {
+        return {
+          name: parsed.name,
+          packageHash: parsed.packageHash,
+          arguments: parsed.bindings.arguments,
+        };
+      }
+    } catch {
+      // Ignore non-binding JSON embedded in user content.
+    }
+  }
+  return undefined;
 }
 
 function isOpenAIToolResultMessage(message: unknown): boolean {
@@ -324,4 +538,24 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+function delayWhileOpen(response: ServerResponse, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      response.off('close', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    response.once('close', finish);
+  });
+}
+
+async function waitForFile(path: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for E2E gate: ${path}`);
+    await delay(25);
+  }
 }

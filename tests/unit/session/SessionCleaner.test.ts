@@ -114,6 +114,55 @@ describe('SessionCleaner', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('删除过期父 session 时联动删除对应 child workspace', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-cleaner-child-'));
+    const sessionId = '20260101-000000-abcd';
+    const sessionsDir = join(root, '.agentcode', 'sessions');
+    const workspace = join(root, '.agentcode', 'skill-workspaces', sessionId);
+    const now = new Date('2026-07-16T00:00:00.000Z');
+    try {
+      await mkdir(workspace, { recursive: true });
+      await mkdir(sessionsDir, { recursive: true });
+      const parent = join(sessionsDir, `${sessionId}.jsonl`);
+      await writeFile(parent, '{}\n', 'utf8');
+      await writeFile(join(workspace, 'child.txt'), 'child', 'utf8');
+      const old = new Date(now.getTime() - 31 * DAY);
+      await utimes(parent, old, old);
+
+      await maybeClean(root, { now: () => now.getTime() });
+
+      await expect(access(parent)).rejects.toThrow();
+      await expect(access(workspace)).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('只删除超过 24h 且无父 archive 的 orphan workspace，保留 paused/可恢复 session', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentcode-cleaner-orphan-'));
+    const now = new Date('2026-07-16T00:00:00.000Z');
+    const sessionsDir = join(root, '.agentcode', 'sessions');
+    const workspaces = join(root, '.agentcode', 'skill-workspaces');
+    const liveId = '20260715-000000-abcd';
+    const orphanId = 'orphan-old';
+    try {
+      await mkdir(join(workspaces, liveId), { recursive: true });
+      await mkdir(join(workspaces, orphanId), { recursive: true });
+      await mkdir(sessionsDir, { recursive: true });
+      await writeFile(join(sessionsDir, `${liveId}.jsonl`), '{}\n', 'utf8');
+      const old = new Date(now.getTime() - 2 * DAY);
+      await utimes(join(workspaces, liveId), old, old);
+      await utimes(join(workspaces, orphanId), old, old);
+
+      await maybeClean(root, { now: () => now.getTime() });
+
+      await expect(access(join(workspaces, liveId))).resolves.toBeUndefined();
+      await expect(access(join(workspaces, orphanId))).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 const DAY = 24 * 60 * 60 * 1000;

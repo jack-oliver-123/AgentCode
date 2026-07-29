@@ -28,6 +28,7 @@ function createOptions(runtime: AppRuntime, overrides: Partial<StatusServiceOpti
     }),
     probeGit: async () => ({ branch: 'main', dirty: true }),
     probeMcp: async () => ({ configured: 2, connected: 1, failed: 1 }),
+    probeSkills: async () => runtime.getSnapshot().skills,
     config: { source: 'project', path: 'C:\\repo\\.agentcode\\config.yaml' },
     ...overrides,
   };
@@ -35,7 +36,36 @@ function createOptions(runtime: AppRuntime, overrides: Partial<StatusServiceOpti
 
 describe('StatusService', () => {
   it('builds a concise status bar for mode, run, estimated tokens, and Queue state', () => {
-    const runtime = new AppRuntime({ mode: 'default' });
+    const runtime = new AppRuntime({
+      mode: 'default',
+      session: {
+        id: 'session-1',
+        createdAt: 1,
+        updatedAt: 1,
+        turnCount: 0,
+        resumed: false,
+        agentMode: 'default',
+        selectedPermissionMode: 'normal',
+        archivePath: '/tmp/session-1.jsonl',
+      },
+    });
+    runtime.dispatch({
+      type: 'skills.changed',
+      sessionId: 'session-1',
+      skills: {
+        catalogGeneration: 7,
+        counts: {
+          available: 3,
+          active: 2,
+          shadowed: 0,
+          quarantined: 0,
+          commandConflicts: 0,
+          watchErrors: 0,
+        },
+        activeNames: ['commit', 'lint'],
+        watchState: 'ready',
+      },
+    });
     runtime.dispatch({
       type: 'queue.changed',
       queue: { count: 2, paused: true, draining: false, version: 3 },
@@ -54,6 +84,8 @@ describe('StatusService', () => {
       queueCount: 2,
       queuePaused: true,
       contextPercent: 25,
+      activeSkillCount: 2,
+      activeSkillNames: ['commit', 'lint'],
     });
   });
 
@@ -91,6 +123,13 @@ describe('StatusService', () => {
       memory: { counts: { user: 2, project: 3 } },
       git: { status: 'available', branch: 'main', dirty: true },
       mcp: { status: 'available', configured: 2, connected: 1, failed: 1 },
+      skills: {
+        status: 'available',
+        catalogGeneration: 0,
+        counts: { available: 0, active: 0, shadowed: 0, quarantined: 0 },
+        activeNames: [],
+        watchState: 'static',
+      },
       config: { source: 'project' },
     });
   });
@@ -130,5 +169,21 @@ describe('StatusService', () => {
       command: { code: 'invalid_arguments', message: 'bad command', at: 10 },
       agent: { code: 'provider_error', message: 'provider failed', retryable: true },
     });
+  });
+
+  it('isolates a failed Skill probe from every other status section', async () => {
+    const runtime = new AppRuntime({ mode: 'default' });
+    const service = new StatusService(createOptions(runtime, {
+      probeSkills: async () => {
+        throw new Error('Skill probe failed');
+      },
+    }));
+
+    const status = await service.getDetailedStatus();
+
+    expect(status.skills).toEqual({ status: 'unavailable' });
+    expect(status.git).toMatchObject({ status: 'available', branch: 'main' });
+    expect(status.mcp).toMatchObject({ status: 'available', configured: 2 });
+    expect(status.memory).toMatchObject({ counts: { user: 2, project: 3 } });
   });
 });

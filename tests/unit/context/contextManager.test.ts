@@ -10,6 +10,7 @@ import { USER_MESSAGES_PLACEHOLDER, type SkillContextSource } from '../../../src
 import { AnthropicProvider } from '../../../src/providers/anthropic/AnthropicProvider.js';
 import { OpenAIProvider } from '../../../src/providers/openai/OpenAIProvider.js';
 import type { ChatModelProvider, ChatMessage, ProviderEvent, ProviderRequest } from '../../../src/providers/types.js';
+import { ArchiveIoUncertainError } from '../../../src/session/SessionArchive.js';
 
 // 最小 mock provider，T2 阶段不使用 stream
 const mockProvider = {} as ChatModelProvider;
@@ -54,6 +55,33 @@ describe('ContextManager - F1 token 估算', () => {
     mgr.onTokenUsage(5000);
     mgr.onMessagesAppended([{ role: 'assistant', content: 'x'.repeat(800) }]);
     expect(mgr.estimated).toBe(5200); // 5000 + ceil(800/4)
+  });
+
+  it('tracks dynamic system tokens before the first Provider usage report', () => {
+    const mgr = makeManager('/tmp/test-cache');
+    mgr.setSystemContextEstimate(400);
+    mgr.onMessagesAppended([{ role: 'user', content: 'x'.repeat(8) }]);
+
+    expect(mgr.estimated).toBe(402);
+  });
+
+  it('replaces only the previously reported system cost when the dynamic system changes', () => {
+    const mgr = makeManager('/tmp/test-cache');
+    mgr.setSystemContextEstimate(400);
+    mgr.onTokenUsage(5_000);
+
+    mgr.setSystemContextEstimate(600);
+
+    expect(mgr.estimated).toBe(5_200);
+  });
+
+  it('rejects invalid dynamic system estimates without changing the current estimate', () => {
+    const mgr = makeManager('/tmp/test-cache');
+    mgr.setSystemContextEstimate(12);
+
+    expect(() => mgr.setSystemContextEstimate(-1)).toThrow(RangeError);
+    expect(() => mgr.setSystemContextEstimate(1.5)).toThrow(RangeError);
+    expect(mgr.estimated).toBe(12);
   });
 });
 
@@ -535,6 +563,34 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     });
   }
 
+  it('在每次摘要 Provider 尝试前重新检查 execution gate，并传播 archive_io_uncertain', async () => {
+    const stream = vi.fn((_request: ProviderRequest) =>
+      streamEvents([
+        {
+          type: 'response.error',
+          error: { code: 'provider_error', message: 'context window exceeded', retryable: false },
+        },
+      ]),
+    );
+    const manager = makeCompactManager(makeStreamProvider(stream));
+    const messages = makeMessages(25);
+    const assertCanExecute = vi.fn(() => {
+      if (stream.mock.calls.length > 0) throw new ArchiveIoUncertainError();
+    });
+
+    await expect(
+      manager.compact(
+        messages,
+        { trigger: 'manual', originalUserMessages: ['原始需求'] },
+        undefined,
+        assertCanExecute,
+      ),
+    ).rejects.toMatchObject({ publicError: { code: 'archive_io_uncertain' } });
+
+    expect(stream).toHaveBeenCalledOnce();
+    expect(assertCanExecute).toHaveBeenCalledTimes(3);
+  });
+
   it.each([
     [13_000, 2_000],
     [14_000, 2_000],
@@ -852,15 +908,9 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     ]);
   });
 
-  it('Skill 按最近使用顺序恢复、按 100000 字符预算截断，且文件块位于 Skill 前并只取一次快照', async () => {
-    const latest = 'LATEST';
-    const middle = `MID:${'m'.repeat(99_976)}`;
-    const older = 'OLDER-CONTENT-SHOULD-BE-PARTIAL';
+  it('忽略旧 Skill context source，压缩后正文只由动态 system 恢复', async () => {
     const getUsedSkillDefinitions = vi.fn(async () => [
-      { id: 'middle', renderedContent: middle, lastUsedOrder: 20 },
-      { id: 'ancient', renderedContent: 'ANCIENT-MUST-NOT-APPEAR', lastUsedOrder: 1 },
-      { id: 'latest', renderedContent: latest, lastUsedOrder: 30 },
-      { id: 'older', renderedContent: older, lastUsedOrder: 10 },
+      { id: 'stale', renderedContent: 'STALE-SKILL-BODY', lastUsedOrder: 1 },
     ]);
     let summaryCalls = 0;
     const stream = vi.fn((_request: ProviderRequest) => {
@@ -888,90 +938,15 @@ describe('ContextManager - F3-F6/F9 compact', () => {
       { outcome: 'compacted', level: 'normal', attempts: 2 },
     );
 
-    expect(getUsedSkillDefinitions).toHaveBeenCalledTimes(1);
+    expect(getUsedSkillDefinitions).not.toHaveBeenCalled();
     expect(messages[2]!.content).toContain('[文件恢复提示]');
-    expect(messages[3]!.content).toContain('[技能定义恢复]');
-    const restoredDefinitions = messages[3]!.content.slice('[技能定义恢复]\n'.length).split('\n\n');
-    expect(restoredDefinitions).toEqual([latest, middle, older.slice(0, 10)]);
-    expect(messages[3]!.content).not.toContain('ANCIENT-MUST-NOT-APPEAR');
-    expect(messages[4]).toEqual({ role: 'user', content: 'turn user 3' });
-    expect((manager as unknown as { _compactedPrefixLength: number })._compactedPrefixLength).toBe(4);
+    expect(messages.some((message) => message.content.includes('[技能定义恢复]'))).toBe(false);
+    expect(messages.some((message) => message.content.includes('STALE-SKILL-BODY'))).toBe(false);
+    expect(messages[3]).toEqual({ role: 'user', content: 'turn user 3' });
+    expect((manager as unknown as { _compactedPrefixLength: number })._compactedPrefixLength).toBe(3);
   });
 
-  it('Skill 的 100000 字符预算包含定义间分隔符', async () => {
-    const getUsedSkillDefinitions = vi.fn(async () =>
-      Array.from({ length: 40_000 }, (_, index) => ({
-        id: `skill-${index}`,
-        renderedContent: 'x',
-        lastUsedOrder: 40_000 - index,
-      })),
-    );
-    const manager = makeCompactManager(makeStreamProvider(() => validSummaryStream()), {
-      skillContextSource: { getUsedSkillDefinitions },
-    });
-    const messages = makeMessages(8);
-
-    await manager.compact(messages, { trigger: 'manual', originalUserMessages: ['原始需求'] });
-
-    const skillBody = messages[2]!.content.slice('[技能定义恢复]\n'.length);
-    expect(skillBody.length).toBeLessThanOrEqual(100_000);
-    expect(skillBody.length).toBe(100_000);
-  });
-
-  it('Skill 截断不拆分 UTF-16 surrogate pair，并在截断项后停止', async () => {
-    const getUsedSkillDefinitions = vi.fn(async () => [
-      { id: 'emoji-boundary', renderedContent: `${'a'.repeat(99_999)}😀`, lastUsedOrder: 2 },
-      { id: 'older', renderedContent: 'OLDER-MUST-NOT-APPEAR', lastUsedOrder: 1 },
-    ]);
-    const manager = makeCompactManager(makeStreamProvider(() => validSummaryStream()), {
-      skillContextSource: { getUsedSkillDefinitions },
-    });
-    const messages = makeMessages(8);
-
-    await manager.compact(messages, { trigger: 'manual', originalUserMessages: ['原始需求'] });
-
-    const skillBody = messages[2]!.content.slice('[技能定义恢复]\n'.length);
-    expect(skillBody).toBe('a'.repeat(99_999));
-    expect(skillBody).not.toMatch(/[\uD800-\uDFFF]/u);
-    expect(skillBody).not.toContain('\uFFFD');
-    expect(skillBody).not.toContain('OLDER-MUST-NOT-APPEAR');
-  });
-
-  it.each([
-    [
-      'reject',
-      async (): Promise<unknown> => {
-        throw new Error('skill source unavailable');
-      },
-    ],
-    [
-      '返回异常结构',
-      async (): Promise<unknown> => [{ id: 'bad', renderedContent: 42, lastUsedOrder: 1 }],
-    ],
-  ])('Skill source %s 时返回 attempts=0 且不改写数组或估算', async (_name, loadSnapshots) => {
-    const getUsedSkillDefinitions = vi.fn(loadSnapshots);
-    const stream = vi.fn<ChatModelProvider['stream']>();
-    const manager = makeCompactManager(makeStreamProvider(stream), {
-      skillContextSource: { getUsedSkillDefinitions } as unknown as SkillContextSource,
-    });
-    manager.onTokenUsage(8_000);
-    const messages = makeMessages(8);
-    const snapshot = structuredClone(messages);
-    const estimate = manager.estimated;
-
-    await expect(manager.compact(messages, { trigger: 'manual', originalUserMessages: ['原始需求'] })).resolves.toEqual(
-      { outcome: 'failed', level: 'normal', attempts: 0 },
-    );
-    expect(getUsedSkillDefinitions).toHaveBeenCalledTimes(1);
-    expect(stream).not.toHaveBeenCalled();
-    expect(messages).toEqual(snapshot);
-    expect(manager.estimated).toBe(estimate);
-  });
-
-  it('摘要失败时不插入已获取的文件或 Skill 恢复块', async () => {
-    const getUsedSkillDefinitions = vi.fn(async () => [
-      { id: 'skill', renderedContent: 'SKILL-CONTENT', lastUsedOrder: 1 },
-    ]);
+  it('摘要失败时不插入已获取的文件恢复块', async () => {
     const manager = makeCompactManager(
       makeStreamProvider(() =>
         streamEvents([
@@ -979,7 +954,6 @@ describe('ContextManager - F3-F6/F9 compact', () => {
           { type: 'response.complete' },
         ]),
       ),
-      { skillContextSource: { getUsedSkillDefinitions } },
     );
     manager.onMessagesAppended(
       makeObservedToolBatch([{ id: 'failed-summary-file', name: 'read_file', data: { path: 'src/failure.ts' } }]),
@@ -991,7 +965,6 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     await expect(manager.compact(messages, { trigger: 'manual', originalUserMessages: ['原始需求'] })).resolves.toEqual(
       { outcome: 'failed', level: 'normal', attempts: 1 },
     );
-    expect(getUsedSkillDefinitions).toHaveBeenCalledTimes(1);
     expect(messages).toEqual(snapshot);
     expect(manager.estimated).toBe(estimate);
   });
@@ -1006,6 +979,30 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     ).resolves.toEqual({ outcome: 'skipped', reason: 'below_threshold', attempts: 0 });
     expect(stream).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [0, 6_999, 'skipped'],
+    [1, 7_000, 'skipped'],
+    [2, 7_001, 'compacted'],
+  ] as const)(
+    '动态 system 增加 %s tokens 时 normal 水位估算为 %s 并得到 %s',
+    async (systemTokens, expectedEstimate, expectedOutcome) => {
+      const stream = vi.fn((_request: ProviderRequest) => validSummaryStream());
+      const manager = makeCompactManager(makeStreamProvider(stream));
+      manager.onTokenUsage(6_999);
+      manager.setSystemContextEstimate(systemTokens);
+      const messages = makeMessages(8);
+
+      expect(manager.estimated).toBe(expectedEstimate);
+      const result = await manager.compact(messages, {
+        trigger: 'auto',
+        originalUserMessages: ['原始需求'],
+      });
+
+      expect(result.outcome).toBe(expectedOutcome);
+      expect(stream).toHaveBeenCalledTimes(expectedOutcome === 'compacted' ? 1 : 0);
+    },
+  );
 
   it('manual 在低水位仍按 normal 成功压缩，并使用九节两阶段单次请求', async () => {
     let capturedRequest: ProviderRequest | undefined;
@@ -1317,7 +1314,7 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     expect(messages).toEqual(snapshot);
   });
 
-  it('emergency 摘要普通失败后机械保留全部用户原文、恢复块和最近 5 个完整工具 turn', async () => {
+  it('emergency 摘要普通失败后机械保留全部用户原文、文件恢复块和最近 5 个完整工具 turn', async () => {
     const getUsedSkillDefinitions = vi.fn(async () => [
       { id: 'emergency-skill', renderedContent: 'EMERGENCY-SKILL', lastUsedOrder: 1 },
     ]);
@@ -1347,7 +1344,7 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     });
 
     expect(stream).toHaveBeenCalledTimes(1);
-    expect(getUsedSkillDefinitions).toHaveBeenCalledTimes(1);
+    expect(getUsedSkillDefinitions).not.toHaveBeenCalled();
     expect(messages[0]).toMatchObject({ role: 'user' });
     for (const [index, content] of originalUserMessages.entries()) {
       expect(messages[0]!.content).toContain(
@@ -1360,8 +1357,9 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     expect(messages[1]!.content).not.toContain('摘要替代');
     expect(messages[2]!.content).toContain('[文件恢复提示]');
     expect(messages[2]!.content).toContain('src/emergency.ts');
-    expect(messages[3]!.content).toBe('[技能定义恢复]\nEMERGENCY-SKILL');
-    expect(messages.slice(4)).toEqual(originalMessages.slice(3 * 4));
+    expect(messages.some((message) => message.content.includes('[技能定义恢复]'))).toBe(false);
+    expect(messages.some((message) => message.content.includes('EMERGENCY-SKILL'))).toBe(false);
+    expect(messages.slice(3)).toEqual(originalMessages.slice(3 * 4));
     expect(messages.some((message) => message.content.includes('tool turn user 2'))).toBe(false);
 
     const toolCalls = new Set(
@@ -1372,7 +1370,7 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     const toolResults = messages.filter((message) => message.role === 'tool');
     expect(toolResults).toHaveLength(5);
     expect(toolResults.every((message) => toolCalls.has(message.toolCallId))).toBe(true);
-    expect((manager as unknown as { _compactedPrefixLength: number })._compactedPrefixLength).toBe(4);
+    expect((manager as unknown as { _compactedPrefixLength: number })._compactedPrefixLength).toBe(3);
     const totalChars = messages.reduce((sum, message) => sum + message.content.length, 0);
     expect(manager.estimated).toBe(Math.ceil(totalChars / 4));
   });
@@ -1408,7 +1406,7 @@ describe('ContextManager - F3-F6/F9 compact', () => {
       },
     ],
     ['异常结构', async (): Promise<unknown> => [{ id: 'bad', renderedContent: 42, lastUsedOrder: 1 }]],
-  ])('emergency 在 Skill source %s 时以空 Skill 继续摘要和机械兜底', async (_name, loadSnapshots) => {
+  ])('emergency 忽略旧 Skill source %s 并继续机械兜底', async (_name, loadSnapshots) => {
     const getUsedSkillDefinitions = vi.fn(loadSnapshots);
     const stream = vi.fn((_request: ProviderRequest) =>
       streamEvents([
@@ -1429,7 +1427,7 @@ describe('ContextManager - F3-F6/F9 compact', () => {
       manager.compact(messages, { trigger: 'manual', originalUserMessages: ['原始需求'] }),
     ).resolves.toEqual({ outcome: 'emergency_fallback', level: 'emergency', attempts: 1 });
 
-    expect(getUsedSkillDefinitions).toHaveBeenCalledTimes(1);
+    expect(getUsedSkillDefinitions).not.toHaveBeenCalled();
     expect(stream).toHaveBeenCalledTimes(1);
     expect(messages[2]!.content).toContain('[文件恢复提示]');
     expect(messages[2]!.content).toContain('src/still-restored.ts');
@@ -1526,15 +1524,15 @@ describe('ContextManager - F3-F6/F9 compact', () => {
     }
     expect(messages.filter((message) => message.content.includes('[会话历史摘要]'))).toHaveLength(1);
     expect(messages.filter((message) => message.content.includes('[文件恢复提示]'))).toHaveLength(1);
-    expect(messages.filter((message) => message.content.includes('[技能定义恢复]'))).toHaveLength(1);
+    expect(messages.filter((message) => message.content.includes('[技能定义恢复]'))).toHaveLength(0);
     expect(messages[0]!.content.match(/<user_message index="/g)).toHaveLength(allOriginalUsers.length);
     for (const [index, content] of allOriginalUsers.entries()) {
       expect(messages[0]!.content).toContain(
         `<user_message index="${index + 1}" length="${content.length}">\n${content}\n</user_message>`,
       );
     }
-    expect((manager as unknown as { _compactedPrefixLength: number })._compactedPrefixLength).toBe(4);
-    expect(getUsedSkillDefinitions).toHaveBeenCalledTimes(2);
+    expect((manager as unknown as { _compactedPrefixLength: number })._compactedPrefixLength).toBe(3);
+    expect(getUsedSkillDefinitions).not.toHaveBeenCalled();
   });
 
   it('重复 compact 第二次失败保留数组、估算和上一代摘要，后续可重试成功', async () => {

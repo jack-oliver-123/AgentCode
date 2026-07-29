@@ -105,6 +105,25 @@ export type CommandAction =
   | (CommandActionBase & { type: 'queue_run' })
   | (CommandActionBase & { type: 'queue_remove'; index: number; expectedVersion?: number })
   | (CommandActionBase & { type: 'queue_clear'; expectedVersion?: number })
+  | (CommandActionBase & {
+      type: 'invoke_skill';
+      sessionId: string;
+      name: string;
+      sourceId: string;
+      packageHash: string;
+      catalogGeneration: number;
+      rawArguments: string;
+      argv: readonly string[];
+      uiText: string;
+    })
+  | (CommandActionBase & {
+      type: 'deactivate_skill';
+      sessionId: string;
+      name?: string;
+      all?: boolean;
+      catalogGeneration: number;
+    })
+  | (CommandActionBase & { type: 'reload_skills' })
   | (CommandActionBase & { type: 'request_queue_remove'; index: number; expectedVersion: number })
   | (CommandActionBase & { type: 'request_queue_clear'; expectedVersion: number })
   | (CommandActionBase & { type: 'steer'; text: string })
@@ -135,6 +154,7 @@ export interface CommandRegistryView<TCommand extends CommandDescriptor = Comman
   lookup(name: string): TCommand | undefined;
   listVisible(): readonly TCommand[];
   suggest(name: string, limit?: number): readonly TCommand[];
+  capture?(): CommandRegistryView<TCommand>;
 }
 
 export interface ParsedCommandInput<TCommand extends CommandDescriptor = CommandDescriptor> {

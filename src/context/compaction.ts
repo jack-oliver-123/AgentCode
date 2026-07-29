@@ -299,14 +299,8 @@ export function createFileRecoveryMessage(paths: readonly string[]): ChatMessage
 }
 
 export function createSkillRecoveryMessage(contents: readonly string[]): ChatMessage | undefined {
-  if (contents.length === 0) {
-    return undefined;
-  }
-
-  return {
-    role: 'user',
-    content: `[技能定义恢复]\n${contents.join('\n\n')}`,
-  };
+  void contents;
+  return undefined;
 }
 
 export function createEmergencyMessages(userMessages: readonly string[]): ChatMessage[] {

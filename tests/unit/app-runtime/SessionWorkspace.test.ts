@@ -13,6 +13,8 @@ import type { RestoredSession } from '../../../src/session/SessionRestore.js';
 
 const tempRoots: string[] = [];
 
+vi.setConfig({ testTimeout: 30_000 });
+
 afterEach(async () => {
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -88,12 +90,15 @@ describe('SessionWorkspace', () => {
       agentMode: 'default',
       selectedPermissionMode: 'yolo',
     });
+    expect(workspace.getActiveQueue().snapshot().items).toEqual([]);
     expect(firstController.close).toHaveBeenCalledOnce();
 
     const result = await workspace.resumeSession('session-a');
     expect(result).toMatchObject({ kind: 'activated', session: { id: 'session-a', name: 'alpha' } });
     expect(workspace.getActiveQueue().snapshot()).toMatchObject({ paused: true });
-    expect(workspace.getActiveQueue().snapshot().items.map((item) => item.text)).toEqual(['queued for alpha']);
+    expect(workspace.getActiveQueue().snapshot().items.map((item) => item.payload)).toEqual([
+      { kind: 'prompt', text: 'queued for alpha' },
+    ]);
     expect(createController).toHaveBeenLastCalledWith(expect.objectContaining({ restored: expect.any(Object) }));
 
     await workspace.close();

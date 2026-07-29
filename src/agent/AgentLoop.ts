@@ -1,4 +1,5 @@
 import type {
+  AgentLoopEnvironment,
   AgentLoopDeps,
   AgentLoopEvent,
   AgentLoopInput,
@@ -8,13 +9,17 @@ import type {
   RetryConfig,
   ToolExecutionResult,
 } from './types.js';
-import type { ProviderEvent, ProviderRequest } from '../providers/types.js';
-import type { ToolRegistry } from '../tools/types.js';
+import type { ProviderEvent, ProviderRequest, ProviderTextMessage } from '../providers/types.js';
+import type { ToolExecutionContext, ToolRegistry } from '../tools/types.js';
 import type { PublicError } from '../shared/errors.js';
 import { checkStopCondition } from './stopCondition.js';
 import { createBatches, executeBatches } from './ToolScheduler.js';
 import { toPublicError } from '../shared/errors.js';
 import { enhanceToolDeclarations } from '../system-prompt/enhanceToolDeclarations.js';
+import {
+  ACTIVATE_SKILL_TOOL_NAME,
+  type ControlToolExecutionResult,
+} from './ControlToolRegistry.js';
 
 const SUBMIT_PLAN_TOOL_NAME = 'submit_plan';
 
@@ -27,11 +32,8 @@ export async function* runAgentLoop(
   input: AgentLoopInput,
   deps: AgentLoopDeps,
 ): AsyncGenerator<AgentLoopEvent, void, undefined> {
-  const { provider, toolRegistry, createToolContext, config, model, thinking } = deps;
+  const { provider, createToolContext, config, thinking } = deps;
   const { signal } = input;
-
-  // 根据 mode 过滤工具集
-  const activeRegistry = resolveRegistry(toolRegistry, input.mode);
 
   // reminder 注入：创建临时副本，不 mutate 原始 input.userMessage
   const effectiveUserMessage =
@@ -47,9 +49,6 @@ export async function* runAgentLoop(
 
   // 记录初始消息数量，后续新增的就是 turnMessages
   const initialMessageCount = messages.length;
-
-  // 工具声明在循环内不变，提前计算
-  const declarations = enhanceToolDeclarations(activeRegistry.getProviderDeclarations());
 
   let iteration = 0;
   let consecutiveUnknownTools = 0;
@@ -81,14 +80,25 @@ export async function* runAgentLoop(
       return;
     }
 
+    let environment: AgentLoopEnvironment;
+    try {
+      environment = await resolveIterationEnvironment(deps, input, iteration);
+    } catch (error) {
+      input.closeSteerInput?.();
+      yield { type: 'loop.failed', error: toPublicError(error), iteration };
+      return;
+    }
+    const activeRegistry = environment.ordinaryToolRegistry;
+    const declarations = enhanceToolDeclarations([...environment.providerDeclarations]);
+
     // 构建 provider request
     const request: ProviderRequest = {
-      model,
+      model: environment.model,
       messages: [...messages],
       thinking,
       tools: declarations,
       toolChoice: 'auto',
-      ...(deps.system !== undefined ? { system: deps.system } : {}),
+      ...(environment.system !== undefined ? { system: environment.system } : {}),
       ...(signal !== undefined ? { signal } : {}),
     };
 
@@ -100,6 +110,7 @@ export async function* runAgentLoop(
       iteration,
       signal,
       input.closeSteerInput,
+      deps.assertCanExecute,
     );
 
     // streamWithRetry 返回 undefined 表示已 yield loop.failed 并需要终止
@@ -142,7 +153,7 @@ export async function* runAgentLoop(
     });
 
     // 任何停止条件满足时直接退出（natural, cancelled, max_iterations, unknown_tool_limit）
-    if (decision.stop) {
+    if (decision.stop && !(decision.reason === 'cancelled' && hasToolCalls)) {
       const reason = decision.reason === 'provider_error' ? 'unknown_tool_limit' : decision.reason;
       input.closeSteerInput?.();
       yield {
@@ -157,11 +168,8 @@ export async function* runAgentLoop(
 
     // 有工具调用 → 执行
     if (hasToolCalls) {
-      // 分批
-      const { batches, unknownResults } = createBatches(turnToolCalls, activeRegistry);
-
       // 更新连续未知工具计数
-      const hasKnownTool = turnToolCalls.some((c) => activeRegistry.get(c.name) !== undefined);
+      const hasKnownTool = turnToolCalls.some((call) => isKnownCall(call, environment));
       if (hasKnownTool) {
         consecutiveUnknownTools = 0;
       } else {
@@ -179,7 +187,10 @@ export async function* runAgentLoop(
         hasError: false,
       });
 
-      if (postCountDecision.stop) {
+      if (
+        postCountDecision.stop &&
+        !(postCountDecision.reason === 'cancelled' && hasToolCalls)
+      ) {
         const reason = postCountDecision.reason === 'provider_error' ? 'unknown_tool_limit' : postCountDecision.reason;
         input.closeSteerInput?.();
         yield {
@@ -194,23 +205,26 @@ export async function* runAgentLoop(
 
       // yield tool_call.start 事件
       for (const call of turnToolCalls) {
-        const knownTool = activeRegistry.get(call.name) !== undefined;
+        const knownTool = isKnownCall(call, environment);
         yield { type: 'tool_call.start', call, knownTool, iteration };
       }
 
-      // 执行 batches
       const context = createToolContext(signal);
-      const batchResults = await executeBatches(batches, activeRegistry, context);
-
-      // 合并 unknown results 和 batch results，按原始调用顺序排列
-      const resultMap = new Map<string, { call: ProviderToolCall; result: ToolExecutionResult; durationMs: number }>();
-      for (const r of unknownResults) {
-        resultMap.set(r.call.id, { ...r, durationMs: 0 });
+      let allResults: ExecutedToolCall[];
+      try {
+        allResults = yield* executeIterationToolCalls(
+          turnToolCalls,
+          environment,
+          context,
+          messages,
+          input.consumeSteer,
+          deps.assertCanExecute,
+        );
+      } catch (error) {
+        input.closeSteerInput?.();
+        yield { type: 'loop.failed', error: toPublicError(error), iteration };
+        return;
       }
-      for (const r of batchResults) {
-        resultMap.set(r.call.id, r);
-      }
-      const allResults = turnToolCalls.map((tc) => resultMap.get(tc.id)!).filter(Boolean);
 
       // yield tool_call.result 事件
       for (const { call, result, durationMs } of allResults) {
@@ -236,9 +250,25 @@ export async function* runAgentLoop(
         messages.push(toolResultMessage);
       }
 
+      for (const { continuationMessages } of allResults) {
+        if (continuationMessages !== undefined) messages.push(...continuationMessages);
+      }
+
       if (steerAfterResponse.length > 0) {
         messages.push(formatSteerGuidance(steerAfterResponse));
         yield { type: 'steer.consumed', items: steerAfterResponse };
+      }
+
+      if (signal?.aborted) {
+        input.closeSteerInput?.();
+        yield {
+          type: 'loop.completed',
+          finalText: turnText,
+          totalIterations: iteration,
+          reason: 'cancelled',
+          turnMessages: messages.slice(initialMessageCount),
+        };
+        return;
       }
 
       // 检查 submit_plan
@@ -305,6 +335,7 @@ async function* streamWithRetry(
   iteration: number,
   signal: AbortSignal | undefined,
   closeSteerInput: (() => void) | undefined,
+  assertCanExecute: (() => void) | undefined,
 ): AsyncGenerator<AgentLoopEvent, ProviderStreamResult | undefined, undefined> {
   let lastError: PublicError | undefined;
 
@@ -337,6 +368,7 @@ async function* streamWithRetry(
     let streamError: PublicError | undefined;
 
     try {
+      assertCanExecute?.();
       for await (const event of provider.stream(request)) {
         switch (event.type) {
           case 'content.delta':
@@ -377,7 +409,7 @@ async function* streamWithRetry(
     }
 
     if (signal?.aborted) {
-      return { turnText, turnToolCalls: [], promptTokensDelta, completionTokensDelta };
+      return { turnText, turnToolCalls, promptTokensDelta, completionTokensDelta };
     }
 
     // 成功路径
@@ -440,6 +472,320 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 // ─── 辅助函数 ─────────────────────────────────────────────────────────
 
+interface ExecutedToolCall {
+  readonly call: ProviderToolCall;
+  readonly result: ToolExecutionResult;
+  readonly durationMs: number;
+  readonly continuationMessages?: readonly ProviderTextMessage[];
+}
+
+async function resolveIterationEnvironment(
+  deps: AgentLoopDeps,
+  input: AgentLoopInput,
+  iteration: number,
+): Promise<AgentLoopEnvironment> {
+  const environment =
+    deps.resolveEnvironment === undefined
+      ? createLegacyEnvironment(deps, input, iteration)
+      : await deps.resolveEnvironment({
+          iteration,
+          mode: input.mode,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+
+  if (environment.iteration !== iteration) {
+    throw new Error(
+      `AgentLoop environment iteration mismatch: expected ${iteration}, received ${environment.iteration}.`,
+    );
+  }
+  const declarationNames = new Set<string>();
+  for (const declaration of environment.providerDeclarations) {
+    if (declarationNames.has(declaration.name)) {
+      throw new Error(`AgentLoop environment contains duplicate declaration "${declaration.name}".`);
+    }
+    declarationNames.add(declaration.name);
+    if (
+      environment.ordinaryToolRegistry.get(declaration.name) === undefined &&
+      environment.controlToolPort?.isControlTool(declaration.name) !== true
+    ) {
+      throw new Error(
+        `AgentLoop environment declaration "${declaration.name}" has no execution route.`,
+      );
+    }
+  }
+  return environment;
+}
+
+function createLegacyEnvironment(
+  deps: AgentLoopDeps,
+  input: AgentLoopInput,
+  iteration: number,
+): AgentLoopEnvironment {
+  const ordinaryToolRegistry = resolveRegistry(deps.toolRegistry, input.mode);
+  return {
+    runSnapshotId: 'legacy-static-environment',
+    iteration,
+    model: deps.model,
+    ...(deps.system === undefined ? {} : { system: deps.system }),
+    ordinaryToolRegistry,
+    providerDeclarations: ordinaryToolRegistry.getProviderDeclarations(),
+    skillExecutionModes: new Map(),
+  };
+}
+
+function isKnownCall(call: ProviderToolCall, environment: AgentLoopEnvironment): boolean {
+  return (
+    environment.ordinaryToolRegistry.get(call.name) !== undefined ||
+    environment.controlToolPort?.isControlTool(call.name) === true
+  );
+}
+
+async function* executeIterationToolCalls(
+  calls: ProviderToolCall[],
+  environment: AgentLoopEnvironment,
+  context: ToolExecutionContext,
+  messages: readonly ProviderMessage[],
+  consumeSteer: (() => readonly import('./types.js').SteerGuidance[]) | undefined,
+  assertCanExecute: (() => void) | undefined,
+): AsyncGenerator<AgentLoopEvent, ExecutedToolCall[], undefined> {
+  const results = new Map<ProviderToolCall, ExecutedToolCall>();
+  if (context.signal?.aborted) {
+    return calls.map((call) =>
+      createImmediateResult(call, createCancelledByStopResult(call.name)),
+    );
+  }
+  const activationCalls = calls.filter((call) => call.name === ACTIVATE_SKILL_TOOL_NAME);
+
+  if (activationCalls.length > 0) {
+    const hasIsolated = activationCalls.some(
+      (call) => resolveActivationMode(call, environment) === 'isolated',
+    );
+    const ambiguous = activationCalls.length > 1 && hasIsolated;
+
+    if (ambiguous) {
+      for (const call of activationCalls) {
+        results.set(call, createImmediateResult(call, createAmbiguousActivationResult(call.name)));
+      }
+    } else {
+      for (const call of activationCalls) {
+        if (context.signal?.aborted) {
+          results.set(call, createImmediateResult(call, createCancelledByStopResult(call.name)));
+          continue;
+        }
+        assertCanExecute?.();
+        const executed = yield* executeControlCall(
+          call,
+          environment,
+          context,
+          messages,
+          consumeSteer,
+          assertCanExecute,
+        );
+        results.set(call, executed);
+      }
+    }
+
+    for (const call of calls) {
+      if (results.has(call)) {
+        continue;
+      }
+      const result = context.signal?.aborted
+        ? createCancelledByStopResult(call.name)
+        : createActivationBarrierResult(call.name);
+      results.set(call, createImmediateResult(call, result));
+    }
+    return calls.map((call) => results.get(call)!);
+  }
+
+  const ordinaryCalls: ProviderToolCall[] = [];
+  for (const call of calls) {
+    if (environment.controlToolPort?.isControlTool(call.name) === true) {
+      if (context.signal?.aborted) {
+        results.set(call, createImmediateResult(call, createCancelledByStopResult(call.name)));
+      } else {
+        assertCanExecute?.();
+        const executed = yield* executeControlCall(
+          call,
+          environment,
+          context,
+          messages,
+          consumeSteer,
+          assertCanExecute,
+        );
+        results.set(call, executed);
+      }
+    } else {
+      ordinaryCalls.push(call);
+    }
+  }
+
+  const { batches, unknownResults } = createBatches(
+    ordinaryCalls,
+    environment.ordinaryToolRegistry,
+  );
+  for (const unknown of unknownResults) {
+    results.set(unknown.call, createImmediateResult(unknown.call, unknown.result));
+  }
+  for (const executed of await executeBatches(
+    batches,
+    environment.ordinaryToolRegistry,
+    context,
+    assertCanExecute,
+  )) {
+    results.set(executed.call, executed);
+  }
+
+  return calls.map(
+    (call) =>
+      results.get(call) ??
+      createImmediateResult(call, {
+        ok: false,
+        toolName: call.name,
+        error: {
+          code: 'tool_internal_error',
+          message: 'Tool call did not produce a paired result.',
+          retryable: false,
+        },
+        meta: { durationMs: 0, timedOut: false },
+      }),
+  );
+}
+
+async function* executeControlCall(
+  call: ProviderToolCall,
+  environment: AgentLoopEnvironment,
+  context: ToolExecutionContext,
+  messages: readonly ProviderMessage[],
+  consumeSteer: (() => readonly import('./types.js').SteerGuidance[]) | undefined,
+  assertCanExecute: (() => void) | undefined,
+): AsyncGenerator<AgentLoopEvent, ExecutedToolCall, undefined> {
+  const startedAt = Date.now();
+  const port = environment.controlToolPort;
+  if (port === undefined) {
+    return createImmediateResult(call, {
+      ok: false,
+      toolName: call.name,
+      error: {
+        code: 'unknown_tool',
+        message: `Control tool "${call.name}" is unavailable.`,
+        retryable: false,
+      },
+      meta: { durationMs: 0, timedOut: false },
+    });
+  }
+
+  const generator = port.dispatch(call, {
+    environment,
+    messages: cloneProviderMessages(messages),
+    ...(context.signal === undefined ? {} : { signal: context.signal }),
+    ...(consumeSteer === undefined ? {} : { consumeSteer }),
+    ...(assertCanExecute === undefined ? {} : { assertCanExecute }),
+  });
+  while (true) {
+    assertCanExecute?.();
+    const next = await generator.next();
+    if (next.done) {
+      const { result, continuationMessages } = splitControlExecutionResult(next.value);
+      return {
+        call,
+        result,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        ...(continuationMessages === undefined ? {} : { continuationMessages }),
+      };
+    }
+    yield next.value;
+  }
+}
+
+function splitControlExecutionResult(value: ControlToolExecutionResult): {
+  readonly result: ToolExecutionResult;
+  readonly continuationMessages?: readonly ProviderTextMessage[];
+} {
+  const { continuationMessages, ...result } = value;
+  if (continuationMessages === undefined) return { result: result as ToolExecutionResult };
+  const validated = continuationMessages.map((message) => {
+    if (message.role !== 'user' || message.provenance !== 'skill-invocation') {
+      throw new Error('Control continuation messages must be user-role Skill invocation bindings.');
+    }
+    return { ...message };
+  });
+  return { result: result as ToolExecutionResult, continuationMessages: validated };
+}
+
+function cloneProviderMessages(messages: readonly ProviderMessage[]): readonly ProviderMessage[] {
+  return Object.freeze(
+    messages.map((message) =>
+      Object.freeze(
+        'toolCalls' in message
+          ? { ...message, toolCalls: Object.freeze(message.toolCalls.map((call) => Object.freeze({ ...call }))) }
+          : { ...message },
+      ),
+    ),
+  );
+}
+
+function resolveActivationMode(
+  call: ProviderToolCall,
+  environment: AgentLoopEnvironment,
+): 'shared' | 'isolated' | undefined {
+  try {
+    const input = JSON.parse(call.argumentsText) as unknown;
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+      return undefined;
+    }
+    const name = (input as { name?: unknown }).name;
+    return typeof name === 'string' ? environment.skillExecutionModes.get(name) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function createImmediateResult(
+  call: ProviderToolCall,
+  result: ToolExecutionResult,
+): ExecutedToolCall {
+  return { call, result, durationMs: 0 };
+}
+
+function createActivationBarrierResult(toolName: string): ToolExecutionResult {
+  return {
+    ok: false,
+    toolName,
+    error: {
+      code: 'activation_barrier',
+      message: 'Retry this tool on the next iteration after Skill activation is applied.',
+      retryable: true,
+    },
+    meta: { durationMs: 0, timedOut: false },
+  };
+}
+
+function createAmbiguousActivationResult(toolName: string): ToolExecutionResult {
+  return {
+    ok: false,
+    toolName,
+    error: {
+      code: 'ambiguous_activation_batch',
+      message: 'A batch cannot mix shared and isolated Skill activations or contain multiple isolated activations.',
+      retryable: true,
+    },
+    meta: { durationMs: 0, timedOut: false },
+  };
+}
+
+function createCancelledByStopResult(toolName: string): ToolExecutionResult {
+  return {
+    ok: false,
+    toolName,
+    error: {
+      code: 'cancelled_by_stop',
+      message: 'Execution cancelled by Stop before this tool started.',
+      retryable: false,
+    },
+    meta: { durationMs: 0, timedOut: false },
+  };
+}
+
 function resolveRegistry(registry: ToolRegistry, mode: 'default' | 'plan'): ToolRegistry {
   if (mode === 'default') {
     return registry;
@@ -465,5 +811,12 @@ function serializeToolResult(result: ToolExecutionResult): string {
       return '[Tool result could not be serialized]';
     }
   }
-  return `Error: ${result.error.message}`;
+  return JSON.stringify({
+    ok: false,
+    error: {
+      code: result.error.code,
+      message: result.error.message,
+      retryable: result.error.retryable,
+    },
+  });
 }

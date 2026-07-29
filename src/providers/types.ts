@@ -4,13 +4,17 @@ import type { ProviderToolCall, ProviderToolDeclaration } from '../tools/types.j
 
 export type MessageRole = 'user' | 'assistant';
 
+export type ProviderTextProvenance = 'steer' | 'skill-invocation' | 'skill-result';
+
 export type ChatMessage = ProviderTextMessage | ProviderAssistantToolCallMessage | ProviderToolResultMessage;
 
 export interface ProviderTextMessage {
   role: MessageRole;
   content: string;
   /** Internal provenance is stripped by provider adapters and preserved in session archives. */
-  provenance?: 'steer';
+  provenance?: ProviderTextProvenance;
+  /** Internal display text. Provider adapters must serialize content instead. */
+  uiText?: string;
 }
 
 export interface ProviderAssistantToolCallMessage {

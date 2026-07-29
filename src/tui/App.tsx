@@ -1,14 +1,15 @@
-import { Box, Text, useInput } from 'ink';
+import { Box, Text, useInput, useStdout } from 'ink';
 import React, { type ReactElement, useEffect, useState } from 'react';
 
-import type { AppRuntime } from '../app/runtime/AppRuntime.js';
-import type { InputRouter } from '../app/runtime/InputRouter.js';
-import type { StatusService } from '../app/status/StatusService.js';
 import type {
   InteractionCoordinator,
   InteractionRequest,
   InteractionResponse,
 } from '../app/interaction/InteractionCoordinator.js';
+import type { AppRuntime } from '../app/runtime/AppRuntime.js';
+import type { InputRouter } from '../app/runtime/InputRouter.js';
+import type { PanelDescriptor } from '../app/runtime/types.js';
+import type { StatusService } from '../app/status/StatusService.js';
 import type { ResolvedConfig } from '../config/schema.js';
 import { CommandHelpPanel } from './components/CommandHelpPanel.js';
 import { CommandOutput } from './components/CommandOutput.js';
@@ -18,6 +19,7 @@ import { MemoryPanel } from './components/MemoryPanel.js';
 import { NoticeBar } from './components/NoticeBar.js';
 import { PermissionPrompt } from './components/PermissionPrompt.js';
 import { ReviewPanel } from './components/ReviewPanel.js';
+import { SkillPanel } from './components/SkillPanel.js';
 import { StatusBar } from './components/StatusBar.js';
 import { StatusPanel } from './components/StatusPanel.js';
 import { TranscriptPane } from './components/TranscriptPane.js';
@@ -46,6 +48,7 @@ export function App({
   onDispose,
 }: AppProps): ReactElement {
   const { snapshot, routeInput } = useAppRuntime(runtime, inputRouter);
+  const { stdout } = useStdout();
   const [permissionPrompt, setPermissionPrompt] = useState(() => permissionPromptCoordinator?.getSnapshot());
   const [runtimeControlActive, setRuntimeControlActive] = useState(false);
   const statusBar = statusService.getStatusBar();
@@ -53,7 +56,11 @@ export function App({
   const permissionModalActive = permissionPrompt !== undefined && permissionPromptCoordinator !== undefined;
   const interactionModalActive = interaction !== undefined && interactionCoordinator !== undefined;
   const modalActive = permissionModalActive || interactionModalActive;
-  const panelCapturesInput = snapshot.panel?.kind === 'memory' ||
+  const terminalRows = stdout?.rows !== undefined && stdout.rows > 0 ? stdout.rows : undefined;
+  const skillPanelMaxRows = getSkillPanelMaxRows(terminalRows, modalActive);
+  const panelCapturesInput =
+    snapshot.panel?.kind === 'memory' ||
+    snapshot.panel?.kind === 'skill' ||
     (snapshot.panel?.kind === 'help' && Array.isArray(snapshot.panel.data));
 
   useEffect(() => {
@@ -71,9 +78,12 @@ export function App({
     };
   }, [permissionPromptCoordinator]);
 
-  useEffect(() => () => {
-    void onDispose?.();
-  }, [onDispose]);
+  useEffect(
+    () => () => {
+      void onDispose?.();
+    },
+    [onDispose],
+  );
 
   useEffect(() => {
     const notice = snapshot.notice;
@@ -86,10 +96,12 @@ export function App({
 
   useInput((_input, key) => {
     if (
-      key.escape &&
-      snapshot.panel !== undefined &&
-      permissionPrompt === undefined &&
-      interaction === undefined
+      shouldClosePanelOnEscape(
+        key.escape,
+        snapshot.panel,
+        permissionPrompt !== undefined || interaction !== undefined,
+        runtimeControlActive,
+      )
     ) {
       runtime.dispatch({ type: 'panel.closed', id: snapshot.panel.id });
     }
@@ -110,7 +122,7 @@ export function App({
   };
 
   return (
-    <Box flexDirection="column" paddingX={1}>
+    <Box flexDirection="column" paddingX={1} height={terminalRows}>
       <StatusBar cwd={cwd} resolvedConfig={resolvedConfig} snapshot={statusBar} />
       <TranscriptPane
         messages={snapshot.chat.messages}
@@ -134,7 +146,20 @@ export function App({
           onCommand={(command) => routeInput(command, 'enter')}
         />
       ) : null}
-      {snapshot.panel !== undefined && snapshot.panel.kind !== 'help' && snapshot.panel.kind !== 'status' && snapshot.panel.kind !== 'review' && snapshot.panel.kind !== 'memory' ? (
+      {snapshot.panel?.kind === 'skill' ? (
+        <SkillPanel
+          data={snapshot.panel.data}
+          active={panelCapturesInput && !modalActive && !runtimeControlActive}
+          maxRows={skillPanelMaxRows}
+          onCommand={(command) => routeInput(command, 'enter')}
+        />
+      ) : null}
+      {snapshot.panel !== undefined &&
+      snapshot.panel.kind !== 'help' &&
+      snapshot.panel.kind !== 'status' &&
+      snapshot.panel.kind !== 'review' &&
+      snapshot.panel.kind !== 'memory' &&
+      snapshot.panel.kind !== 'skill' ? (
         <Box flexDirection="column" marginY={1} paddingLeft={2}>
           <Text color="blue">{snapshot.panel.title}</Text>
           <Text wrap="wrap">{JSON.stringify(snapshot.panel.data, null, 2)}</Text>
@@ -154,11 +179,7 @@ export function App({
         />
       ) : null}
       {interactionModalActive && !permissionModalActive ? (
-        <InteractionPrompt
-          request={interaction}
-          active={!runtimeControlActive}
-          onRespond={respondToInteraction}
-        />
+        <InteractionPrompt request={interaction} active={!runtimeControlActive} onRespond={respondToInteraction} />
       ) : null}
       <InputPane
         activeRun={snapshot.run.phase !== 'idle' || snapshot.queue.draining}
@@ -171,6 +192,21 @@ export function App({
       />
     </Box>
   );
+}
+
+export function shouldClosePanelOnEscape(
+  escapePressed: boolean,
+  panel: PanelDescriptor | undefined,
+  modalOwnsInput: boolean,
+  runtimeControlOwnsInput: boolean,
+): panel is PanelDescriptor {
+  return escapePressed && panel !== undefined && !modalOwnsInput && !runtimeControlOwnsInput;
+}
+
+export function getSkillPanelMaxRows(terminalRows: number | undefined, modalActive: boolean): number {
+  if (terminalRows === undefined || !Number.isFinite(terminalRows)) return 18;
+  const reservedRows = modalActive ? 29 : 12;
+  return Math.max(0, Math.min(18, Math.floor(terminalRows) - reservedRows));
 }
 
 function isInteractionRequest(value: unknown): value is InteractionRequest {

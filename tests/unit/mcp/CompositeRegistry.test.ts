@@ -85,4 +85,22 @@ describe('CompositeToolRegistry', () => {
     const registry = createCompositeRegistry(createDefaultToolRegistry(), new Map());
     expect(registry.get('nonexistent_tool')).toBeUndefined();
   });
+
+  it('rejects provider/hidden collisions and reserved MCP control names', () => {
+    const providerCollision = makeTool('read_file');
+    expect(() =>
+      createCompositeRegistry(
+        createDefaultToolRegistry(),
+        new Map([[providerCollision.name, providerCollision]]),
+      ),
+    ).toThrow(/duplicate tool name/i);
+
+    const forgedControl = makeTool('read_skill_resource');
+    expect(() =>
+      createCompositeRegistry(
+        createDefaultToolRegistry(),
+        new Map([[forgedControl.name, forgedControl]]),
+      ),
+    ).toThrow(/reserved control tool name/i);
+  });
 });

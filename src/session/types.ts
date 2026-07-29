@@ -1,6 +1,7 @@
 import type { AgentLoopMode } from '../agent/types.js';
 import type { ProviderProtocol } from '../config/schema.js';
 import type { PublicError } from '../shared/errors.js';
+import type { SkillSessionArchiveActivity } from './archiveSchema.js';
 
 export type MessageRole = 'user' | 'assistant';
 
@@ -28,7 +29,16 @@ export type ChatSessionDraftActivity =
 export type ChatSessionActivity =
   | { id: string; type: 'steer'; text: string; createdAt: number }
   | { id: string; type: 'stopped'; runId: string; createdAt: number }
-  | { id: string; type: 'review'; reviewId: string; summary: string; findingCount: number; createdAt: number };
+  | { id: string; type: 'review'; reviewId: string; summary: string; findingCount: number; createdAt: number }
+  | {
+      id: string;
+      type: 'skill';
+      event: SkillSessionArchiveActivity['type'];
+      name: string;
+      sourceId: string;
+      packageHash: string;
+      createdAt: number;
+    };
 
 export interface ChatSessionDraft {
   id: string;

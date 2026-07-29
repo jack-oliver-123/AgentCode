@@ -79,13 +79,21 @@ export class OpenAIProvider implements ChatModelProvider {
       let finishReason: string | undefined;
       const toolCalls = new Map<number, OpenAIToolCallAccumulator>();
       const streamTimeoutController = new AbortController();
-      const sseIterator = readSseStream(stream, { signal: streamTimeoutController.signal })[Symbol.asyncIterator]();
+      const streamSignal =
+        request.signal === undefined
+          ? streamTimeoutController.signal
+          : AbortSignal.any([request.signal, streamTimeoutController.signal]);
+      const sseIterator = readSseStream(stream, { signal: streamSignal })[Symbol.asyncIterator]();
 
       try {
         while (true) {
           const { done, value: sseEvent } = await readNextSseEvent(sseIterator, this.config.request.timeoutMs, () => {
             streamTimeoutController.abort();
           });
+
+          if (request.signal?.aborted === true) {
+            throw createCancellationError();
+          }
 
           if (done === true) {
             throw createProtocolError('OpenAI-compatible provider stream ended before a completion signal.');

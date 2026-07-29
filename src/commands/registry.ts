@@ -85,16 +85,7 @@ export class CommandRegistry<TCommand extends CommandDescriptor = CommandDescrip
 
   suggest(name: string, limit = 3): readonly TCommand[] {
     this.assertSealed();
-    if (limit <= 0) return [];
-    const query = normalizeCommandName(name);
-    if (query.length === 0) return [];
-
-    return this.visible
-      .map((command, order) => ({ command, order, score: suggestionScore(query, command) }))
-      .filter((candidate): candidate is { command: TCommand; order: number; score: number } => candidate.score !== undefined)
-      .sort((left, right) => left.score - right.score || left.order - right.order)
-      .slice(0, limit)
-      .map((candidate) => candidate.command);
+    return rankCommandSuggestions(this.visible, name, limit);
   }
 
   private assertSealed(): void {
@@ -136,6 +127,22 @@ export class CommandRegistry<TCommand extends CommandDescriptor = CommandDescrip
       }
     }
   }
+}
+
+export function rankCommandSuggestions<TCommand extends CommandDescriptor>(
+  commands: readonly TCommand[],
+  name: string,
+  limit = 3,
+): readonly TCommand[] {
+  if (limit <= 0) return [];
+  const query = normalizeCommandName(name);
+  if (query.length === 0) return [];
+  return commands
+    .map((command, order) => ({ command, order, score: suggestionScore(query, command) }))
+    .filter((candidate): candidate is { command: TCommand; order: number; score: number } => candidate.score !== undefined)
+    .sort((left, right) => left.score - right.score || left.order - right.order)
+    .slice(0, limit)
+    .map((candidate) => candidate.command);
 }
 
 export function normalizeCommandName(name: string): string {

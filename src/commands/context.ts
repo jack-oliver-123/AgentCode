@@ -8,6 +8,7 @@ import type {
 } from '../app/runtime/types.js';
 import type { SessionQueueSnapshot } from '../app/session/SessionQueueStore.js';
 import type { WorkspaceSessionSummary } from '../app/session/SessionWorkspace.js';
+import type { SkillSessionSnapshot } from '../app/skills/types.js';
 import type { CommandOperation } from './types.js';
 
 export interface CommandContext<TStatus = unknown> {
@@ -19,6 +20,7 @@ export interface CommandContext<TStatus = unknown> {
   permissions: PermissionSnapshot;
   permissionRules: readonly PermissionRuleView[];
   memory: MemoryIndexSnapshot;
+  skillSession?: SkillSessionSnapshot;
   status: TStatus;
 }
 
@@ -30,6 +32,7 @@ export interface CommandContextBuilderOptions<TStatus = unknown> {
   getMemorySnapshot: () => Promise<MemoryIndexSnapshot>;
   getSessionSnapshots?: () => Promise<readonly WorkspaceSessionSummary[]>;
   getQueueSnapshot?: () => SessionQueueSnapshot;
+  getSkillSessionSnapshot?: () => SkillSessionSnapshot;
   getStatusSnapshot: (operation?: CommandOperation) => Promise<TStatus>;
   createExecutionId?: IdGenerator;
 }
@@ -54,13 +57,19 @@ export class CommandContextBuilder<TStatus = unknown> {
       queue: this.options.getQueueSnapshot?.() ?? {
         sessionId: session.id,
         version: app.queue.version,
+        generation: app.queue.version,
         paused: app.queue.paused,
         restored: session.resumed,
+        state: 'ready',
+        diagnostics: [],
         items: [],
       },
       permissions: this.options.getPermissionSnapshot(),
       permissionRules,
       memory,
+      ...(this.options.getSkillSessionSnapshot === undefined
+        ? {}
+        : { skillSession: this.options.getSkillSessionSnapshot() }),
       status,
     };
     return deepFreeze(structuredClone(context));

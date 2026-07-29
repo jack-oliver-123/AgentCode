@@ -121,6 +121,30 @@ notes:
     expect(disabledResolved.config.autoNotesEnabled).toBe(false);
   });
 
+  it('normalizes project mcp_servers into the runtime config', async () => {
+    const workspace = await createTempWorkspace();
+    await writeAgentConfig(
+      workspace.project,
+      `
+protocol: openai
+model: gpt-4.1
+base_url: https://api.openai.com/v1
+api_key: sk-test-mcp-config
+mcp_servers:
+  local:
+    type: stdio
+    command: node
+    args: [server.mjs]
+`,
+    );
+
+    const resolved = await loadConfig({ cwd: workspace.project, homeDir: workspace.home });
+
+    expect(resolved.config.mcpServers).toEqual({
+      local: { type: 'stdio', command: 'node', args: ['server.mjs'], env: {} },
+    });
+  });
+
   it('does not fall back to global config when project config exists but is invalid', async () => {
     const workspace = await createTempWorkspace();
     const sentinelKey = 'sk-test-sentinel-project-secret';

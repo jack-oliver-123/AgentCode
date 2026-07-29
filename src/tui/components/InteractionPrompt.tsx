@@ -63,17 +63,17 @@ export function InteractionPrompt({ request, onRespond, active = true }: Interac
   }, { isActive: active });
 
   return (
-    <Box flexDirection="column" borderStyle="single" borderColor="yellow" paddingX={1}>
+    <Box flexDirection="column" flexShrink={0} borderStyle="single" borderColor="yellow" paddingX={1}>
       <Text color="yellow" bold>{interactionTitle(request)}</Text>
-      <Text color="gray">request: {request.id}</Text>
+      <Text color="gray" wrap="truncate-end">request: {singleLine(request.id)}</Text>
       {request.kind === 'session-picker' ? (
         <>
-          <Text>Search: {query}</Text>
+          <Text wrap="truncate-end">Search: {singleLine(query)}</Text>
           {choices.length === 0 ? <Text color="yellow">No matching sessions.</Text> : null}
           {visibleChoices.map((choice, index) => {
             const choiceIndex = windowStart + index;
             return (
-            <Text key={choice.id} color={choiceIndex === selected ? 'cyan' : 'white'}>
+            <Text key={choice.id} color={choiceIndex === selected ? 'cyan' : 'white'} wrap="truncate-end">
               {choiceIndex === selected ? '❯ ' : '  '}{choice.name ?? '(unnamed)'} · {choice.id}
               {' '}· {new Date(choice.updatedAt).toISOString().replace('T', ' ').slice(0, 16)}
               {choice.current ? ' · current' : choice.locked ? ' · locked' : choice.restorable === false ? ' · unavailable' : ' · restorable'}
@@ -84,12 +84,16 @@ export function InteractionPrompt({ request, onRespond, active = true }: Interac
         </>
       ) : (
         <>
-          <Text wrap="wrap">{confirmationDescription(request)}</Text>
+          <Text wrap="truncate-end">{singleLine(confirmationDescription(request))}</Text>
           <Text color="gray">Y/Enter confirm · N/Esc cancel</Text>
         </>
       )}
     </Box>
   );
+}
+
+function singleLine(value: string): string {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, ' ');
 }
 
 function interactionTitle(request: InteractionRequest): string {
