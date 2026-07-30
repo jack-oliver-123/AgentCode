@@ -781,7 +781,15 @@ fi
 sleep 1
 
 send_prompt 'second question'
-wait_for_pane_text 'I remember first answer.' 10
+wait_for_visible_pane_text 'I remember first answer.' 10
+wait_for_visible_pane_text 'SECOND-LONG-LINE-23' 10
+wait_for_visible_pane_text 'second question' 10
+wait_for_visible_pane_text 'Ask AgentCode about this project' 10
+
+TWO_TURN_VISIBLE_PANE="$(capture_visible_pane)"
+if [[ "$TWO_TURN_VISIBLE_PANE" == *'FIRST-LONG-'* || "$TWO_TURN_VISIBLE_PANE" == *'streammarker first answer'* ]]; then
+  fail 'first-turn characters remained in the visible pane after the second long response'
+fi
 
 send_prompt 'please read the fixture file'
 wait_for_pane_text 'Tool summary: fixture says tool loop works.' 15
