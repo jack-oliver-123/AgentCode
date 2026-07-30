@@ -19,6 +19,7 @@ export interface TranscriptPaneProps {
 
 interface TranscriptMessageProps {
   message: ChatMessage;
+  currentTurn: boolean;
 }
 
 interface DraftMessageProps {
@@ -30,30 +31,71 @@ export function TranscriptPane({ messages, draft, activities = [], showThinking 
   const visibleMessageLimit = draft === undefined ? MAX_VISIBLE_MESSAGES : MAX_VISIBLE_MESSAGES_WITH_DRAFT;
   const hiddenMessageCount = Math.max(0, messages.length - visibleMessageLimit);
   const visibleMessages = messages.slice(-visibleMessageLimit);
-  const hasConversation = messages.length > 0 || draft !== undefined;
+  const latestUserIndex = findLatestUserIndex(visibleMessages);
+  const currentTurnStart = latestUserIndex >= 0 ? latestUserIndex : Math.max(0, visibleMessages.length - 1);
+  const historyMessages = visibleMessages.slice(0, currentTurnStart);
+  const currentMessages = visibleMessages.slice(currentTurnStart);
+  const hasConversation = messages.length > 0 || draft !== undefined || activities.length > 0;
 
   return (
-    <Box flexDirection="column" marginY={1} flexShrink={1} overflowY="hidden">
+    <Box
+      flexDirection="column"
+      marginY={1}
+      minHeight={0}
+      flexShrink={1}
+      overflowY="hidden"
+      justifyContent="flex-end"
+    >
       {!hasConversation ? (
-        <Box flexDirection="column">
+        <Box flexDirection="column" flexShrink={0}>
           <Text color="cyan">Ready for a new AgentCode conversation.</Text>
           <Text color="gray">Ask a question about your project or describe what you want to explore.</Text>
         </Box>
       ) : null}
-      {hiddenMessageCount > 0 ? (
-        <Text color="gray">… {hiddenMessageCount} earlier messages hidden; latest context is shown below</Text>
+      {hiddenMessageCount > 0 || historyMessages.length > 0 ? (
+        <Box
+          flexDirection="column"
+          minHeight={0}
+          flexShrink={2}
+          overflowY="hidden"
+          justifyContent="flex-end"
+        >
+          {hiddenMessageCount > 0 ? (
+            <Box flexShrink={0}>
+              <Text color="gray">… {hiddenMessageCount} earlier messages hidden; latest context is shown below</Text>
+            </Box>
+          ) : null}
+          {historyMessages.map((message) => (
+            <TranscriptMessage key={message.id} message={message} currentTurn={false} />
+          ))}
+        </Box>
       ) : null}
-      {visibleMessages.map((message) => (
-        <TranscriptMessage key={message.id} message={message} />
-      ))}
-      {activities.slice(-4).map((activity) => (
-        <Text key={activity.id} color={activity.type === 'steer' ? 'cyan' : 'yellow'}>
-          {formatActivity(activity)}
-        </Text>
-      ))}
-      {draft !== undefined ? <DraftMessage draft={draft} showThinking={showThinking} /> : null}
+      {hasConversation ? (
+        <Box flexDirection="column" minHeight={4} flexShrink={1} overflowY="hidden" justifyContent="flex-end">
+          {currentMessages.map((message) => (
+            <TranscriptMessage key={message.id} message={message} currentTurn />
+          ))}
+          {activities.length > 0 ? (
+            <Box flexDirection="column" minHeight={0} flexShrink={1} overflowY="hidden" justifyContent="flex-end">
+              {activities.slice(-4).map((activity) => (
+                <Box key={activity.id} flexShrink={0}>
+                  <Text color={activity.type === 'steer' ? 'cyan' : 'yellow'}>{formatActivity(activity)}</Text>
+                </Box>
+              ))}
+            </Box>
+          ) : null}
+          {draft !== undefined ? <DraftMessage draft={draft} showThinking={showThinking} /> : null}
+        </Box>
+      ) : null}
     </Box>
   );
+}
+
+function findLatestUserIndex(messages: readonly ChatMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role === 'user') return index;
+  }
+  return -1;
 }
 
 function formatActivity(activity: ChatSessionActivity): string {
@@ -88,34 +130,52 @@ function formatActivity(activity: ChatSessionActivity): string {
   }
 }
 
-function TranscriptMessage({ message }: TranscriptMessageProps): ReactElement {
+function TranscriptMessage({ message, currentTurn }: TranscriptMessageProps): ReactElement {
   const textParts = message.parts.filter((part) => part.type === 'text');
   const toolUseParts = message.parts.filter((part) => part.type === 'tool_use');
   const text = truncateText(textParts.map((part) => part.text).join(''));
 
   if (message.role === 'user') {
     return (
-      <Box marginBottom={1}>
-        <Box flexShrink={0} width={2}>
-          <Text color="blue">▌</Text>
-        </Box>
-        <Box flexDirection="column" flexShrink={1}>
-          <Text color="cyan" wrap="wrap">
-            {text}
-          </Text>
+      <Box
+        flexDirection="column"
+        marginBottom={1}
+        minHeight={0}
+        flexShrink={0}
+        overflowY="hidden"
+        justifyContent="flex-end"
+      >
+        <Box flexShrink={0}>
+          <Box flexShrink={0} width={2}>
+            <Text color="blue">▌</Text>
+          </Box>
+          <Box flexDirection="column" flexShrink={1}>
+            <Text color="cyan" wrap="wrap">
+              {text}
+            </Text>
+          </Box>
         </Box>
       </Box>
     );
   }
 
   return (
-    <Box flexDirection="column" marginBottom={1} paddingLeft={2}>
-      {toolUseParts.map((part, index) => (
-        <Text key={index} color={part.isError ? 'yellow' : 'gray'} wrap="wrap">
-          ┄ {part.summary}
-        </Text>
-      ))}
-      {text.length > 0 ? <Text wrap="wrap">{text}</Text> : null}
+    <Box
+      flexDirection="column"
+      marginBottom={1}
+      minHeight={currentTurn ? 1 : 0}
+      flexShrink={currentTurn ? 1 : 0}
+      overflowY="hidden"
+      justifyContent="flex-end"
+    >
+      <Box flexDirection="column" paddingLeft={2} flexShrink={0}>
+        {toolUseParts.map((part, index) => (
+          <Text key={index} color={part.isError ? 'yellow' : 'gray'} wrap="wrap">
+            ┄ {part.summary}
+          </Text>
+        ))}
+        {text.length > 0 ? <Text wrap="wrap">{text}</Text> : null}
+      </Box>
     </Box>
   );
 }
@@ -126,16 +186,25 @@ function DraftMessage({ draft, showThinking }: DraftMessageProps): ReactElement 
   const statusText = formatDraftStatus(draft, showThinking);
 
   return (
-    <Box flexDirection="column" marginBottom={1} paddingLeft={2}>
-      <Text color="blue">
-        {frame} {statusText}
-      </Text>
-      {draft.activity.type === 'tool' ? null : <Text wrap="wrap">{visibleText}</Text>}
-      {showThinking && draft.thinkingText.length > 0 ? (
-        <Text color="gray" wrap="wrap">
-          Thinking: {truncateText(draft.thinkingText, 'tail')}
+    <Box
+      flexDirection="column"
+      marginBottom={1}
+      minHeight={2}
+      flexShrink={1}
+      overflowY="hidden"
+      justifyContent="flex-end"
+    >
+      <Box flexDirection="column" paddingLeft={2} flexShrink={0}>
+        <Text color="blue">
+          {frame} {statusText}
         </Text>
-      ) : null}
+        {draft.activity.type === 'tool' ? null : <Text wrap="wrap">{visibleText}</Text>}
+        {showThinking && draft.thinkingText.length > 0 ? (
+          <Text color="gray" wrap="wrap">
+            Thinking: {truncateText(draft.thinkingText, 'tail')}
+          </Text>
+        ) : null}
+      </Box>
     </Box>
   );
 }

@@ -1,6 +1,8 @@
-import { renderToString, type Instance } from 'ink';
+import { Writable } from 'node:stream';
+
+import { Box, render, renderToString, Text, type Instance, useStdout } from 'ink';
 import React from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { bootstrapApp } from '../../../src/app/bootstrapApp.js';
 import { AppRuntime } from '../../../src/app/runtime/AppRuntime.js';
@@ -10,7 +12,7 @@ import type { AgentConfig, ResolvedConfig } from '../../../src/config/schema.js'
 import { ChatSessionController } from '../../../src/session/ChatSessionController.js';
 import type { ChatMessage, ChatSessionDraft } from '../../../src/session/types.js';
 import { AgentCodeError } from '../../../src/shared/errors.js';
-import { App } from '../../../src/tui/App.js';
+import { App, getTerminalLayoutRows } from '../../../src/tui/App.js';
 import { removeLastGrapheme } from '../../../src/tui/components/InputPane.js';
 import { TranscriptPane } from '../../../src/tui/components/TranscriptPane.js';
 import {
@@ -19,6 +21,8 @@ import {
 } from '../../../src/tui/permissionPromptCoordinator.js';
 import { FakeProvider } from '../../helpers/FakeProvider.js';
 import { createTempWorkspace, writeAgentConfig } from '../../helpers/tempConfig.js';
+
+vi.mock('is-in-ci', () => ({ default: false }));
 
 describe('TUI App', () => {
   it('renders model, config source, cwd, status, and empty input prompt', () => {
@@ -188,6 +192,172 @@ describe('TUI App', () => {
     expect(output).toContain('latest-token');
   });
 
+  it('keeps the newest transcript rows intact when terminal height is constrained', () => {
+    const messages: ChatMessage[] = [
+      {
+        id: 'old-user',
+        role: 'user',
+        parts: [{ type: 'text', text: 'OLD-USER-FRAGMENT '.repeat(50) }],
+        createdAt: 1,
+      },
+      {
+        id: 'old-assistant',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'text',
+            text: Array.from({ length: 12 }, (_value, index) => `OLD-ASSISTANT-${index}`).join('\n'),
+          },
+        ],
+        createdAt: 2,
+      },
+      {
+        id: 'latest-user',
+        role: 'user',
+        parts: [{ type: 'text', text: 'LATEST-USER-MARKER' }],
+        createdAt: 3,
+      },
+    ];
+
+    const output = renderToString(
+      <Box flexDirection="column" height={12} width={40} overflowY="hidden">
+        <TranscriptPane
+          messages={messages}
+          draft={{
+            id: 'draft-1',
+            visibleText: [
+              ...Array.from({ length: 12 }, (_value, index) => `CURRENT-DRAFT-LINE-${index}`),
+              'LATEST-DRAFT-MARKER',
+            ].join('\n'),
+            thinkingText: '',
+            activity: { type: 'thinking' },
+          }}
+          showThinking={false}
+        />
+      </Box>,
+      { columns: 40 },
+    );
+
+    const latestUserLine = output.split('\n').find((line) => line.includes('LATEST-USER-MARKER'));
+    const latestDraftLine = output.split('\n').find((line) => line.includes('LATEST-DRAFT-MARKER'));
+    expect(latestUserLine).toBeDefined();
+    expect(latestUserLine).not.toContain('OLD-');
+    expect(latestDraftLine).toBeDefined();
+    expect(latestDraftLine).not.toContain('OLD-');
+    expect(output.split('\n')).toHaveLength(12);
+  });
+
+  it('keeps the latest user visible beside a long completed assistant message', () => {
+    const messages: ChatMessage[] = [
+      {
+        id: 'old-user',
+        role: 'user',
+        parts: [{ type: 'text', text: 'OLD-USER-MARKER' }],
+        createdAt: 1,
+      },
+      {
+        id: 'old-assistant',
+        role: 'assistant',
+        parts: [{ type: 'text', text: 'OLD-ANSWER-MARKER\n'.repeat(8) }],
+        createdAt: 2,
+      },
+      {
+        id: 'latest-user',
+        role: 'user',
+        parts: [{ type: 'text', text: 'LATEST-USER-MARKER' }],
+        createdAt: 3,
+      },
+      {
+        id: 'latest-assistant',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'text',
+            text: [
+              ...Array.from({ length: 12 }, (_value, index) => `CURRENT-ANSWER-LINE-${index}`),
+              'LATEST-ANSWER-MARKER',
+            ].join('\n'),
+          },
+        ],
+        createdAt: 4,
+      },
+    ];
+
+    const output = renderToString(
+      <Box flexDirection="column" height={12} width={40} overflowY="hidden">
+        <TranscriptPane messages={messages} showThinking={false} />
+      </Box>,
+      { columns: 40 },
+    );
+
+    expect(output).toContain('LATEST-USER-MARKER');
+    expect(output).toContain('LATEST-ANSWER-MARKER');
+    expect(output).not.toContain('OLD-');
+    expect(output.split('\n')).toHaveLength(12);
+  });
+
+  it('does not enter Ink fullscreen clearing when a fake TTY rerenders a long transcript', async () => {
+    const initialMessages: ChatMessage[] = [
+      {
+        id: 'first-user',
+        role: 'user',
+        parts: [{ type: 'text', text: 'FIRST-QUESTION-MARKER' }],
+        createdAt: 1,
+      },
+      {
+        id: 'first-assistant',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'text',
+            text: Array.from({ length: 40 }, (_value, index) => `FIRST-ANSWER-LINE-${index}`).join('\n'),
+          },
+        ],
+        createdAt: 2,
+      },
+    ];
+    const updatedMessages: ChatMessage[] = [
+      ...initialMessages,
+      {
+        id: 'latest-user',
+        role: 'user',
+        parts: [{ type: 'text', text: 'LATEST-USER-MARKER' }],
+        createdAt: 3,
+      },
+    ];
+    const draft: ChatSessionDraft = {
+      id: 'latest-draft',
+      visibleText: 'LATEST-DRAFT-MARKER',
+      thinkingText: '',
+      activity: { type: 'thinking' },
+    };
+    const fakeTty = createFakeTty(100, 30);
+    const instance = render(<FakeTtyTranscriptApp messages={initialMessages} />, {
+      stdout: fakeTty.stdout,
+      patchConsole: false,
+      exitOnCtrlC: false,
+      maxFps: 1000,
+    });
+
+    try {
+      await waitForInkRender();
+      const writesBeforeRerender = fakeTty.writes.length;
+      expect(writesBeforeRerender).toBeGreaterThan(0);
+      instance.rerender(<FakeTtyTranscriptApp messages={updatedMessages} draft={draft} />);
+      await waitForInkRender();
+
+      const rerenderOutput = fakeTty.writes.slice(writesBeforeRerender).join('');
+      expect(rerenderOutput).not.toContain('\u001B[2J\u001B[3J\u001B[H');
+      expect(rerenderOutput).toContain('LATEST-USER-MARKER');
+      expect(rerenderOutput).toContain('LATEST-DRAFT-MARKER');
+      expect(rerenderOutput).toContain('COMPOSER-MARKER');
+      expect(Math.max(...fakeTty.writes.map(countRenderedLines))).toBeLessThanOrEqual(30);
+    } finally {
+      instance.unmount();
+      instance.cleanup();
+    }
+  });
+
   it('removes the last grapheme instead of the last UTF-16 code unit', () => {
     expect(removeLastGrapheme('hello😀')).toBe('hello');
     expect(removeLastGrapheme('hello👨‍👩‍👧‍👦')).toBe('hello');
@@ -327,6 +497,45 @@ function createController(provider: FakeProvider, configOverrides: Partial<Agent
     createId: (prefix) => `${prefix}-${++idCounter}`,
     now: () => 1234,
   });
+}
+
+function FakeTtyTranscriptApp({
+  messages,
+  draft,
+}: {
+  messages: ChatMessage[];
+  draft?: ChatSessionDraft;
+}): React.ReactElement {
+  const { stdout } = useStdout();
+  const terminalRows = stdout?.rows !== undefined && stdout.rows > 0 ? stdout.rows : undefined;
+  return (
+    <Box flexDirection="column" height={getTerminalLayoutRows(terminalRows)} overflowY="hidden">
+      <TranscriptPane messages={messages} draft={draft} showThinking={false} />
+      <Text>COMPOSER-MARKER</Text>
+    </Box>
+  );
+}
+
+function createFakeTty(columns: number, rows: number): { stdout: NodeJS.WriteStream; writes: string[] } {
+  const writes: string[] = [];
+  const stdout = new Writable({
+    write(chunk, _encoding, callback) {
+      writes.push(String(chunk));
+      callback();
+    },
+  }) as Writable & { columns: number; rows: number; isTTY: boolean };
+  stdout.columns = columns;
+  stdout.rows = rows;
+  stdout.isTTY = true;
+  return { stdout: stdout as unknown as NodeJS.WriteStream, writes };
+}
+
+function countRenderedLines(output: string): number {
+  return output.length === 0 ? 0 : output.split('\n').length;
+}
+
+async function waitForInkRender(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 function createTestApp(

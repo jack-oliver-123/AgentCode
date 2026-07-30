@@ -10,8 +10,19 @@ const CHILD_STEER_GATE_FILE = process.env['AGENTCODE_MOCK_SSE_CHILD_STEER_GATE_F
 const TRACE_REQUESTS = process.env['AGENTCODE_MOCK_SSE_TRACE'] === '1';
 const RUNTIME_QUEUE_HOLD_MS = 30_000;
 const RUNTIME_QUEUE_PROMPT = 'runtime e2e task';
-const FIRST_REPLY = 'streammarker first answer';
-const SECOND_REPLY = 'I remember first answer.';
+const FIRST_REPLY_CHUNKS = [
+  [...Array.from({ length: 12 }, (_value, index) => `FIRST-LONG-LINE-${index}`), 'streammarker partial'].join(
+    '\n',
+  ),
+  [...Array.from({ length: 20 }, (_value, index) => `FIRST-LONG-TAIL-${index}`), 'streammarker first answer'].join(
+    '\n',
+  ),
+] as const;
+const FIRST_REPLY = FIRST_REPLY_CHUNKS.join('\n');
+const SECOND_REPLY = [
+  ...Array.from({ length: 24 }, (_value, index) => `SECOND-LONG-LINE-${index}`),
+  'I remember first answer.',
+].join('\n');
 const TOOL_FIXTURE_PATH = 'tool-fixture.txt';
 const TOOL_FIXTURE_TEXT = 'fixture says tool loop works';
 const TOOL_FINAL_REPLY = `Tool summary: ${TOOL_FIXTURE_TEXT}.`;
@@ -508,6 +519,7 @@ function matchesMessage(message: unknown, role: string, contentIncludes?: string
 }
 
 function splitReply(reply: string): string[] {
+  if (reply === FIRST_REPLY) return [...FIRST_REPLY_CHUNKS];
   const midpoint = Math.ceil(reply.length / 2);
   return [reply.slice(0, midpoint), reply.slice(midpoint)];
 }

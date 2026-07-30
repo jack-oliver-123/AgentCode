@@ -57,6 +57,7 @@ export function App({
   const interactionModalActive = interaction !== undefined && interactionCoordinator !== undefined;
   const modalActive = permissionModalActive || interactionModalActive;
   const terminalRows = stdout?.rows !== undefined && stdout.rows > 0 ? stdout.rows : undefined;
+  const layoutRows = getTerminalLayoutRows(terminalRows);
   const skillPanelMaxRows = getSkillPanelMaxRows(terminalRows, modalActive);
   const panelCapturesInput =
     snapshot.panel?.kind === 'memory' ||
@@ -122,7 +123,7 @@ export function App({
   };
 
   return (
-    <Box flexDirection="column" paddingX={1} height={terminalRows}>
+    <Box flexDirection="column" paddingX={1} height={layoutRows} overflowY="hidden">
       <StatusBar cwd={cwd} resolvedConfig={resolvedConfig} snapshot={statusBar} />
       <TranscriptPane
         messages={snapshot.chat.messages}
@@ -192,6 +193,11 @@ export function App({
       />
     </Box>
   );
+}
+
+export function getTerminalLayoutRows(terminalRows: number | undefined): number | undefined {
+  if (terminalRows === undefined || !Number.isFinite(terminalRows)) return undefined;
+  return Math.max(1, Math.floor(terminalRows) - 1);
 }
 
 export function shouldClosePanelOnEscape(
